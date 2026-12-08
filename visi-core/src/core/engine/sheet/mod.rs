@@ -1115,7 +1115,7 @@ impl Sheet {
                         last_log_time = Instant::now();
                     }
 
-                    let is_initial = initial_dirty_set.contains(&cell_ref);
+                    let is_initial = initial_dirty_set.remove(&cell_ref);
                     let value_changed = self.commit_single_cell(cell_ref, &mut state);
                     if value_changed {
                         state.details.changed_cells.insert(cell_ref);
@@ -1177,7 +1177,7 @@ impl Sheet {
                 last_log_time = Instant::now();
             }
 
-            let is_initial = initial_dirty_set.contains(&cell_ref);
+            let is_initial = initial_dirty_set.remove(&cell_ref);
             let value_changed = self.commit_single_cell(cell_ref, &mut state);
 
             if value_changed {

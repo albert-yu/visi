@@ -3275,6 +3275,32 @@ mod tests {
     }
 
     #[test]
+    fn incremental_eval_drains_initial_dirty_set_for_convergent_cycles() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 1, 0, "=SUM(A:A)".to_string());
+        let r1 = wb.evaluate_incremental().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 10.0);
+        let sheet_cells = wb.sheets[0].row_count() * wb.sheets[0].col_count();
+        assert!(r1.evaluated_cells <= sheet_cells + 5);
+
+        wb.set_cell(0, 0, 0, "25".to_string());
+        let r_inc = wb.evaluate_incremental().unwrap();
+        assert!(!r_inc.full_recalc);
+        assert_cell_f64(&wb, 0, 1, 0, 25.0);
+        assert!(r_inc.evaluated_cells <= 3);
+
+        let mut wb2 = WorkbookManager::new_empty().unwrap();
+        wb2.set_cell(0, 0, 0, "=B1".to_string());
+        wb2.set_cell(0, 0, 1, "=A1".to_string());
+        let r2 = wb2.evaluate_incremental().unwrap();
+        assert_cell_f64(&wb2, 0, 0, 0, 0.0);
+        assert_cell_f64(&wb2, 0, 0, 1, 0.0);
+        let sheet_cells2 = wb2.sheets[0].row_count() * wb2.sheets[0].col_count();
+        assert!(r2.evaluated_cells <= sheet_cells2 + 5);
+    }
+
+    #[test]
     #[ignore]
     fn bench_incremental_vs_full_eval_10k_cells() {
         let rows = 5000usize;
