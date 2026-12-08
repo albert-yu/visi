@@ -359,15 +359,11 @@ impl Sheet {
         let needed_rows = target_row + 1;
         let final_rows = current_rows.max(needed_rows);
 
-        let initial_cols = self.columns.len();
         while self.columns.len() <= target_col {
             let col_idx = self.columns.len();
             let mut col = DataColumn::new(final_rows);
             col.name = crate::core::parser::col_idx_to_letters(col_idx);
             self.columns.push(col);
-        }
-        if self.columns.len() > initial_cols {
-            self.structural_epoch = self.structural_epoch.wrapping_add(1);
         }
 
         if final_rows > current_rows {

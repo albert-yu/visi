@@ -24,6 +24,7 @@ pub(crate) struct CommitDetails {
     pub(crate) changed_initial: HashMap<CellRef, (ResultData, CellType)>,
     pub(crate) propagated_cells: HashSet<CellRef>,
     pub(crate) remote_dep_ops: Vec<RemoteDepOp>,
+    pub(crate) col_count_dep_updates: Vec<(CellRef, bool)>,
     pub(crate) eval_count: usize,
 }
 
@@ -116,6 +117,61 @@ fn ast_is_volatile(
         | Expr::CellRef { .. }
         | Expr::RangeRef { .. }
         | Expr::StructuredRef { .. } => false,
+    }
+}
+
+fn ast_depends_on_col_count(
+    expr: &crate::core::parser::Expr,
+    context: Option<&Context>,
+    visited_names: &mut HashSet<String>,
+) -> bool {
+    use crate::core::parser::Expr;
+    match expr {
+        Expr::RangeRef { end_col, .. } => *end_col == usize::MAX,
+        Expr::StructuredRef { column, .. } => column.is_none(),
+        Expr::FunctionCall { args, .. } => args
+            .iter()
+            .any(|a| ast_depends_on_col_count(a, context, visited_names)),
+        Expr::BinaryOp { left, right, .. } => {
+            ast_depends_on_col_count(left, context, visited_names)
+                || ast_depends_on_col_count(right, context, visited_names)
+        }
+        Expr::UnaryOp { expr, .. } => ast_depends_on_col_count(expr, context, visited_names),
+        Expr::List(items) => items
+            .iter()
+            .any(|item| ast_depends_on_col_count(item, context, visited_names)),
+        Expr::Slice { expr, start, end } => {
+            ast_depends_on_col_count(expr, context, visited_names)
+                || start
+                    .as_deref()
+                    .is_some_and(|e| ast_depends_on_col_count(e, context, visited_names))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| ast_depends_on_col_count(e, context, visited_names))
+        }
+        Expr::Identifier(name) => {
+            if let Some(ctx) = context {
+                let key = name.to_ascii_uppercase();
+                if visited_names.insert(key) {
+                    for dn in ctx.defined_names {
+                        if dn.name.eq_ignore_ascii_case(name) {
+                            let body = dn.formula.strip_prefix('=').unwrap_or(&dn.formula);
+                            if let Ok(dn_ast) = crate::core::parser::parse_excel_formula(body)
+                                && ast_depends_on_col_count(&dn_ast, context, visited_names)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Error(_)
+        | Expr::CellRef { .. } => false,
     }
 }
 
@@ -723,7 +779,10 @@ impl Sheet {
         }
     }
 
-    pub(crate) fn mark_volatile_dirty_where(&mut self, mut pred: impl FnMut(CellRef) -> bool) -> bool {
+    pub(crate) fn mark_volatile_dirty_where(
+        &mut self,
+        mut pred: impl FnMut(CellRef) -> bool,
+    ) -> bool {
         let cells: Vec<CellRef> = self
             .volatile_cells
             .iter()
@@ -787,7 +846,14 @@ impl Sheet {
             .unwrap_or(CellType::Empty);
 
         let mut detected_num_format: Option<String> = None;
-        let (result, new_deps, compiled_to_cache, mut final_cell_type, is_volatile) = {
+        let (
+            result,
+            new_deps,
+            compiled_to_cache,
+            mut final_cell_type,
+            is_volatile,
+            depends_on_col_count,
+        ) = {
             let is_formula = self
                 .get_src_str_ref(&cell_ref)
                 .is_some_and(|s| s.starts_with('='));
@@ -806,6 +872,7 @@ impl Sheet {
                     vec![],
                     None,
                     CellType::String,
+                    false,
                     false,
                 )
             } else if !src.starts_with('=') {
@@ -889,32 +956,33 @@ impl Sheet {
                 } else {
                     (ResultData::String(src.to_string()), CellType::String)
                 };
-                (res, vec![], None, c_type, false)
+                (res, vec![], None, c_type, false, false)
             } else {
                 let meta = state.compile_meta.as_deref().unwrap_or(&[]);
                 let compiled = crate::core::parser::compile_formula_with_info(src, meta);
                 let eval_src = crate::core::parser::serialize_formula_with_info(&compiled, meta);
-                let (res, deps, is_volatile) = match eval_src.strip_prefix('=') {
-                    Some(body) => match self.eval_excel_with_volatility(
-                        body,
-                        state.context,
-                        Some(cell_ref.row),
-                        Some(cell_ref.col),
-                        state.vba_udfs.as_ref(),
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => (ResultData::Error(e.to_string()), vec![], false),
-                    },
-                    None => match self.eval_with_row(
-                        &eval_src,
-                        state.context,
-                        Some(cell_ref.row),
-                        Some(cell_ref.col),
-                    ) {
-                        Ok((r, d)) => (r, d, false),
-                        Err(e) => (ResultData::Error(e.to_string()), vec![], false),
-                    },
-                };
+                let (res, deps, is_volatile, depends_on_col_count) =
+                    match eval_src.strip_prefix('=') {
+                        Some(body) => match self.eval_excel_with_meta(
+                            body,
+                            state.context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                            state.vba_udfs.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false, false),
+                        },
+                        None => match self.eval_with_row(
+                            &eval_src,
+                            state.context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                        ) {
+                            Ok((r, d)) => (r, d, false, false),
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false, false),
+                        },
+                    };
                 let final_res = if let ResultData::None = res {
                     ResultData::Float(0.0)
                 } else {
@@ -935,6 +1003,7 @@ impl Sheet {
                     Some(compiled),
                     final_cell_type,
                     is_volatile,
+                    depends_on_col_count,
                 )
             }
         };
@@ -961,6 +1030,10 @@ impl Sheet {
         } else {
             self.volatile_cells.remove(&cell_ref);
         }
+        state
+            .details
+            .col_count_dep_updates
+            .push((cell_ref, depends_on_col_count));
 
         if let Some(old_deps) = self.dependencies_rev.remove(&cell_ref) {
             for provider in old_deps {
@@ -1290,23 +1363,25 @@ impl Sheet {
         row: Option<usize>,
         col: Option<usize>,
     ) -> Result<(ResultData, Vec<Dependency>), EngineError> {
-        let (result, deps, _) = self.eval_excel_with_volatility(code, context, row, col, None)?;
+        let (result, deps, _, _) = self.eval_excel_with_meta(code, context, row, col, None)?;
         Ok((result, deps))
     }
 
-    fn eval_excel_with_volatility(
+    fn eval_excel_with_meta(
         &self,
         code: &str,
         context: Option<&Context>,
         row: Option<usize>,
         col: Option<usize>,
         vba_udfs: Option<&HashSet<String>>,
-    ) -> Result<(ResultData, Vec<Dependency>, bool), EngineError> {
+    ) -> Result<(ResultData, Vec<Dependency>, bool, bool), EngineError> {
         let ast = crate::core::parser::parse_excel_formula(code)
             .map_err(|e| EngineError::EvalError(EvalError::UnknownFunction(e)))?;
 
         let mut visited_names = HashSet::new();
         let is_volatile = ast_is_volatile(&ast, context, vba_udfs, &mut visited_names);
+        visited_names.clear();
+        let depends_on_col_count = ast_depends_on_col_count(&ast, context, &mut visited_names);
 
         let mut deps = Vec::new();
         let result = match self.evaluate_ast(&ast, context, row, col, &mut deps, &LetScope::Empty) {
@@ -1318,7 +1393,7 @@ impl Sheet {
             }
             Err(e) => return Err(e),
         };
-        Ok((result, deps, is_volatile))
+        Ok((result, deps, is_volatile, depends_on_col_count))
     }
 
     fn reference_sheet_dims(

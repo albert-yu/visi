@@ -163,6 +163,8 @@ pub(crate) struct CalcState {
     last_fingerprint: Option<u64>,
     remote_cell_deps: HashMap<(String, CellRef), HashSet<(u64, CellRef)>>,
     remote_col_deps: HashMap<(String, usize), HashSet<(u64, CellRef)>>,
+    col_count_dependents: HashSet<(u64, CellRef)>,
+    last_col_counts: Vec<(u64, usize)>,
     last_eval_count: usize,
 }
 
@@ -172,6 +174,19 @@ impl CalcState {
         self.last_fingerprint = None;
         self.remote_cell_deps.clear();
         self.remote_col_deps.clear();
+        self.col_count_dependents.clear();
+        self.last_col_counts.clear();
+    }
+
+    fn apply_col_count_updates(&mut self, dependent_sheet_id: u64, updates: Vec<(CellRef, bool)>) {
+        for (cell, depends) in updates {
+            if depends {
+                self.col_count_dependents.insert((dependent_sheet_id, cell));
+            } else {
+                self.col_count_dependents
+                    .remove(&(dependent_sheet_id, cell));
+            }
+        }
     }
 
     fn apply_remote_diff(
@@ -1114,6 +1129,8 @@ impl WorkbookManager {
                     }
                     self.calc_state
                         .apply_remote_diff(sheet_id, details.remote_dep_ops);
+                    self.calc_state
+                        .apply_col_count_updates(sheet_id, details.col_count_dep_updates);
                     let dependents = self
                         .calc_state
                         .collect_dependents(&sheet_name_lower, &details.propagated_cells);
@@ -1170,8 +1187,32 @@ impl WorkbookManager {
                 sheet.mark_all_dirty();
             }
             self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
-        } else if self.sheets.iter().any(|s| s.has_dirty_cells()) {
-            self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
+        } else {
+            let current_col_counts: Vec<(u64, usize)> =
+                self.sheets.iter().map(|s| (s.id, s.col_count())).collect();
+            if current_col_counts != self.calc_state.last_col_counts
+                && !self.calc_state.col_count_dependents.is_empty()
+            {
+                let deps: Vec<(u64, CellRef)> = self
+                    .calc_state
+                    .col_count_dependents
+                    .iter()
+                    .copied()
+                    .collect();
+                for (dep_sheet_id, dep_cell) in deps {
+                    if let Some(&dep_idx) = sheet_id_to_idx.get(&dep_sheet_id) {
+                        self.sheets[dep_idx].mark_cell_dirty(dep_cell);
+                    }
+                }
+            }
+            if self.sheets.iter().any(|s| s.has_dirty_cells()) {
+                self.propagate_dirty_sheets(
+                    enable_macros,
+                    &sheet_order,
+                    &sheet_id_to_idx,
+                    &mut prop,
+                );
+            }
         }
 
         if self.sheets.iter().any(|s| !s.volatile_cells.is_empty()) {
@@ -1208,6 +1249,8 @@ impl WorkbookManager {
 
         self.calc_state.graph_initialized = true;
         self.calc_state.last_fingerprint = Some(self.calc_fingerprint(enable_macros));
+        self.calc_state.last_col_counts =
+            self.sheets.iter().map(|s| (s.id, s.col_count())).collect();
 
         let mut changed_cells = Vec::new();
         for (idx, initial_map) in prop.changed_initial_by_sheet.into_iter().enumerate() {
@@ -3411,8 +3454,13 @@ mod tests {
         .unwrap();
         wb.add_pivot_field("P1", PivotArea::Row, "Region", None)
             .unwrap();
-        wb.add_pivot_field("P1", PivotArea::Value, "Amount", Some(PivotAggregation::Sum))
-            .unwrap();
+        wb.add_pivot_field(
+            "P1",
+            PivotArea::Value,
+            "Amount",
+            Some(PivotAggregation::Sum),
+        )
+        .unwrap();
 
         wb.set_cell(
             1,
@@ -3565,6 +3613,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn incremental_eval_avoids_full_recalc_on_column_append_and_updates_whole_row_refs() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=A1*2".to_string());
+        wb.evaluate().unwrap();
+
+        let new_col = wb.sheets[0].col_count() + 2;
+        wb.set_cell(0, 0, new_col, "5".to_string());
+        let r_append = wb.evaluate_incremental().unwrap();
+        assert!(!r_append.full_recalc);
+        assert_eq!(r_append.evaluated_cells, 1);
+
+        wb.add_sheet("Summary").unwrap();
+        wb.set_cell(0, 1, 0, "=SUM(1:1)".to_string());
+        wb.set_cell(1, 0, 0, "=SUM(Sheet1!1:1)".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 35.0);
+        assert_cell_f64(&wb, 1, 0, 0, 35.0);
+
+        let wider_col = wb.sheets[0].col_count() + 3;
+        wb.set_cell(0, 0, wider_col, "100".to_string());
+        let r_row = wb.evaluate_incremental().unwrap();
+        assert!(!r_row.full_recalc);
+        assert!(r_row.evaluated_cells <= 4);
+        assert_cell_f64(&wb, 0, 1, 0, 135.0);
+        assert_cell_f64(&wb, 1, 0, 0, 135.0);
+        assert_matches_full_eval(&mut wb);
     }
 
     #[test]
