@@ -590,3 +590,37 @@ test("incremental bytes writes for xlsx and xlsb", () => {
     wb.free();
   }
 });
+
+test("incremental evaluate report and cache invalidation", () => {
+  const wb = new Workbook();
+  wb.addSheet("Second");
+  wb.setCell(0, 0, "10", "Sheet1");
+  wb.setCell(0, 1, "=A1*2", "Sheet1");
+  wb.setCell(0, 0, "=Sheet1!B1+5", "Second");
+
+  const r1 = wb.evaluateIncremental();
+  assert.equal(r1.fullRecalc, true);
+  assert.equal(r1.hasChanges, true);
+  assert.equal(wb.getCell(0, 0, "Second"), 25);
+
+  const noop = wb.evaluateIncremental();
+  assert.equal(noop.fullRecalc, false);
+  assert.equal(noop.evaluatedCells, 0);
+  assert.equal(noop.hasChanges, false);
+
+  wb.setCell(0, 0, "15", "Sheet1");
+  const r2 = wb.evaluateIncremental();
+  assert.equal(r2.fullRecalc, false);
+  assert.equal(r2.evaluatedCells, 3);
+  assert.equal(r2.changedCellCount, 3);
+  assert.equal(wb.getCell(0, 0, "Second"), 35);
+
+  wb.invalidateCalcCache();
+  const r3 = wb.evaluateIncremental();
+  assert.equal(r3.fullRecalc, true);
+
+  wb.evaluateFull();
+  assert.equal(wb.getCell(0, 0, "Second"), 35);
+
+  wb.free();
+});

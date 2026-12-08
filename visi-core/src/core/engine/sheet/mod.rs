@@ -15,6 +15,7 @@ use super::result_data::ResultData;
 
 pub(crate) struct CommitDetails {
     pub(crate) updated_cells: HashSet<CellRef>,
+    pub(crate) changed_cells: HashSet<CellRef>,
     pub(crate) propagated_cells: HashSet<CellRef>,
     pub(crate) removed_remote_deps: Vec<(Dependency, CellRef)>,
     pub(crate) added_remote_deps: Vec<(Dependency, CellRef)>,
@@ -1011,6 +1012,7 @@ impl Sheet {
         let mut initial_dirty: Vec<CellRef> = Vec::new();
         let mut initial_dirty_set: HashSet<CellRef> = HashSet::new();
         let mut updated_cells: HashSet<CellRef> = HashSet::new();
+        let mut changed_cells: HashSet<CellRef> = HashSet::new();
         let mut propagated_cells: HashSet<CellRef> = HashSet::new();
         let mut removed_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
         let mut added_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
@@ -1030,6 +1032,7 @@ impl Sheet {
         if initial_queue_len == 0 {
             return Ok(CommitDetails {
                 updated_cells,
+                changed_cells,
                 propagated_cells,
                 removed_remote_deps,
                 added_remote_deps,
@@ -1127,6 +1130,9 @@ impl Sheet {
                         &mut removed_remote_deps,
                         &mut added_remote_deps,
                     );
+                    if value_changed {
+                        changed_cells.insert(cell_ref);
+                    }
                     if value_changed || is_initial {
                         propagated_cells.insert(cell_ref);
                         self.for_each_local_dependent(cell_ref, |dep| {
@@ -1195,6 +1201,9 @@ impl Sheet {
                 &mut added_remote_deps,
             );
 
+            if value_changed {
+                changed_cells.insert(cell_ref);
+            }
             if value_changed || is_initial {
                 propagated_cells.insert(cell_ref);
                 self.for_each_local_dependent(cell_ref, |dep| {
@@ -1215,6 +1224,7 @@ impl Sheet {
         }
         Ok(CommitDetails {
             updated_cells,
+            changed_cells,
             propagated_cells,
             removed_remote_deps,
             added_remote_deps,
