@@ -131,6 +131,7 @@ pub(crate) struct CalcState {
     last_fingerprint: Option<u64>,
     remote_cell_deps: HashMap<(String, CellRef), HashSet<(u64, CellRef)>>,
     remote_col_deps: HashMap<(String, usize), HashSet<(u64, CellRef)>>,
+    last_eval_count: usize,
 }
 
 impl CalcState {
@@ -1012,6 +1013,7 @@ impl WorkbookManager {
                 };
 
                 if let Ok(details) = details {
+                    self.calc_state.last_eval_count += details.eval_count;
                     self.calc_state.apply_remote_diff(
                         sheet_id,
                         details.removed_remote_deps,
@@ -1019,7 +1021,7 @@ impl WorkbookManager {
                     );
                     let dependents = self
                         .calc_state
-                        .collect_dependents(&sheet_name_lower, &details.updated_cells);
+                        .collect_dependents(&sheet_name_lower, &details.propagated_cells);
                     for (dep_sheet_id, dep_cell) in dependents {
                         if let Some(&dep_idx) = sheet_id_to_idx.get(&dep_sheet_id)
                             && dep_idx != i
@@ -1054,6 +1056,8 @@ impl WorkbookManager {
             .enumerate()
             .map(|(idx, s)| (s.id, idx))
             .collect();
+
+        self.calc_state.last_eval_count = 0;
 
         if needs_full {
             self.calc_state.clear();
@@ -3007,5 +3011,64 @@ mod tests {
         reloaded.set_cell(0, 0, 0, "=Sheet2!A1+1".to_string());
         reloaded.set_cell(1, 0, 0, "=Sheet1!A1+1".to_string());
         reloaded.evaluate().unwrap();
+    }
+
+    #[test]
+    fn incremental_eval_asymmetric_diamond_evaluates_each_cell_once() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "1".to_string());
+        wb.set_cell(0, 0, 1, "=A1+1".to_string());
+        wb.set_cell(0, 0, 2, "=B1+1".to_string());
+        wb.set_cell(0, 0, 3, "=A1+C1".to_string());
+        wb.set_cell(0, 0, 4, "=D1+B1".to_string());
+        wb.evaluate().unwrap();
+
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 5);
+        assert_cell_f64(&wb, 0, 0, 3, 22.0);
+        assert_cell_f64(&wb, 0, 0, 4, 33.0);
+        assert_matches_full_eval(&mut wb);
+
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 0);
+    }
+
+    #[test]
+    fn incremental_eval_short_circuits_unchanged_local_and_remote_dependents() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=IF(A1>0, \"OK\", \"BAD\")".to_string());
+        wb.set_cell(0, 0, 2, "=LEN(B1)".to_string());
+        wb.set_cell(0, 0, 3, "=C1*10".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!B1 & \"!\"".to_string());
+        wb.evaluate().unwrap();
+
+        wb.set_cell(0, 0, 0, "20".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 2);
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "OK!");
+
+        wb.set_cell(0, 0, 0, "-5".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 5);
+        assert_cell_f64(&wb, 0, 0, 3, 30.0);
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "BAD!");
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_propagates_formulatext_when_source_changes_with_same_value() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "=1+1".to_string());
+        wb.set_cell(1, 0, 0, "=FORMULATEXT(Sheet1!A1)".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "=1+1");
+
+        wb.set_cell(0, 0, 0, "=2+0".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "=2+0");
     }
 }
