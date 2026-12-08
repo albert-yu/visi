@@ -693,6 +693,24 @@ impl Sheet {
         self.columns.iter().any(|c| !c.dirty_indices.is_empty())
     }
 
+    pub(crate) fn clear_dependencies(&mut self) {
+        self.dependencies.clear();
+        self.dependencies_rev.clear();
+        self.volatile_cells.clear();
+    }
+
+    pub(crate) fn prune_out_of_bounds_dependencies(&mut self) {
+        let rows = self.row_count();
+        let cols = self.col_count();
+        let in_bounds = |cell: &CellRef| cell.row < rows && cell.col < cols;
+        self.dependencies_rev.retain(|cell, _| in_bounds(cell));
+        self.dependencies.retain(|_, dependents| {
+            dependents.retain(in_bounds);
+            !dependents.is_empty()
+        });
+        self.volatile_cells.retain(in_bounds);
+    }
+
     pub(crate) fn mark_cell_dirty(&mut self, cell: CellRef) {
         if let Some(col) = self.columns.get_mut(cell.col)
             && cell.row < col.src.len()

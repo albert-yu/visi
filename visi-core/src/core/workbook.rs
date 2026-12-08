@@ -1165,6 +1165,7 @@ impl WorkbookManager {
         if needs_full {
             self.calc_state.clear();
             for sheet in &mut self.sheets {
+                sheet.prune_out_of_bounds_dependencies();
                 sheet.mark_all_dirty();
             }
             self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
@@ -3463,6 +3464,47 @@ mod tests {
         assert_eq!(r_chain.evaluated_cells, 3);
         assert_cell_f64(&wb_chain, 0, 0, 0, 25.0);
         assert_matches_full_eval(&mut wb_chain);
+    }
+
+    #[test]
+    fn incremental_eval_clears_stale_deps_on_delete_and_extend() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.set_cell(1, 0, 0, "5".to_string());
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 1, 0, "=A1*2".to_string());
+        let last_row = wb.sheets[0].row_count() - 1;
+        wb.set_cell(0, last_row, 0, "=A2+Other!A1".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, last_row, 0, 25.0);
+
+        wb.delete_row(0, last_row).unwrap();
+        let rows_after = wb.sheets[0].row_count();
+        assert!(
+            wb.sheets[0]
+                .dependencies_rev
+                .keys()
+                .all(|c| c.row < rows_after)
+        );
+        assert!(
+            wb.sheets[0]
+                .dependencies
+                .values()
+                .flatten()
+                .all(|c| c.row < rows_after)
+        );
+        assert!(
+            !wb.calc_state
+                .remote_cell_deps
+                .values()
+                .flatten()
+                .any(|&(_, c)| c.row >= rows_after)
+        );
+
+        wb.sheets[0].extend(crate::core::Direction::Up);
+        let r_ext = wb.evaluate_incremental().unwrap();
+        assert!(r_ext.full_recalc);
+        assert_matches_full_eval(&mut wb);
     }
 
     #[test]

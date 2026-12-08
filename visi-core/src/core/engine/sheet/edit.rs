@@ -244,6 +244,7 @@ impl Sheet {
             return;
         }
         let table_clone = self.clone();
+        let mut drained = false;
         if start.col == end.col {
             let start_index = start.row;
             let end_index = end.row;
@@ -262,6 +263,7 @@ impl Sheet {
                     }
                 } else if start_index < column.len() && end_index >= start_index {
                     column.drain_rows(start_index..=end_index);
+                    drained = true;
                 }
             }
         } else {
@@ -277,9 +279,14 @@ impl Sheet {
 
                     if start_index < column.len() && end_index >= start_index {
                         column.drain_rows(start_index..=end_index);
+                        drained = true;
                     }
                 }
             }
+        }
+        if drained {
+            self.structural_epoch = self.structural_epoch.wrapping_add(1);
+            self.clear_dependencies();
         }
     }
 
@@ -290,6 +297,7 @@ impl Sheet {
         }
         let row_count = self.columns[0].src.len();
         const MAX_COLS: usize = 26;
+        let mut mutated = false;
         match direction {
             Direction::Up => {
                 for column in &mut self.columns {
@@ -301,6 +309,7 @@ impl Sheet {
                         sheet_name: self.name.clone(),
                         index: 0,
                     });
+                mutated = true;
             }
             Direction::Down => {
                 for column in &mut self.columns {
@@ -312,6 +321,7 @@ impl Sheet {
                         sheet_name: self.name.clone(),
                         index: row_count,
                     });
+                mutated = true;
             }
             Direction::Left => {
                 if self.columns.len() < MAX_COLS {
@@ -321,6 +331,7 @@ impl Sheet {
                             sheet_name: self.name.clone(),
                             index: 0,
                         });
+                    mutated = true;
                 }
             }
             Direction::Right => {
@@ -331,9 +342,14 @@ impl Sheet {
                             sheet_name: self.name.clone(),
                             index: self.columns.len() - 1,
                         });
+                    mutated = true;
                 }
             }
             Direction::None => {}
+        }
+        if mutated {
+            self.structural_epoch = self.structural_epoch.wrapping_add(1);
+            self.clear_dependencies();
         }
     }
 
@@ -527,6 +543,7 @@ impl Sheet {
                 });
         }
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.clear_dependencies();
     }
 
     /// Deletes a row, shifting the rows below it up.
@@ -564,6 +581,7 @@ impl Sheet {
                     index,
                 });
             self.structural_epoch = self.structural_epoch.wrapping_add(1);
+            self.clear_dependencies();
             self.mark_all_dirty();
         }
     }
@@ -599,6 +617,7 @@ impl Sheet {
                 index: row,
             });
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.clear_dependencies();
         self.mark_all_dirty();
     }
 
@@ -630,6 +649,7 @@ impl Sheet {
                 index: row,
             });
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.clear_dependencies();
         self.mark_all_dirty();
     }
 
@@ -643,6 +663,7 @@ impl Sheet {
                     index,
                 });
             self.structural_epoch = self.structural_epoch.wrapping_add(1);
+            self.clear_dependencies();
             self.mark_all_dirty();
         }
     }
@@ -669,6 +690,7 @@ impl Sheet {
                 });
         }
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
+        self.clear_dependencies();
         self.mark_all_dirty();
     }
 
