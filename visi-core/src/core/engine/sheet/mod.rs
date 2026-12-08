@@ -701,11 +701,18 @@ impl Sheet {
         }
     }
 
-    pub(crate) fn mark_volatile_dirty(&mut self) {
-        let cells: Vec<CellRef> = self.volatile_cells.iter().copied().collect();
+    pub(crate) fn mark_volatile_dirty_where(&mut self, mut pred: impl FnMut(CellRef) -> bool) -> bool {
+        let cells: Vec<CellRef> = self
+            .volatile_cells
+            .iter()
+            .copied()
+            .filter(|&c| pred(c))
+            .collect();
+        let any = !cells.is_empty();
         for cell in cells {
             self.mark_cell_dirty(cell);
         }
+        any
     }
 
     /// Commit all changed src items with a context for sheet lookups
@@ -3408,6 +3415,7 @@ impl Sheet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn materialize_range(
         &self,
         sheet_opt: &Option<String>,
@@ -3416,6 +3424,7 @@ impl Sheet {
         end_row: usize,
         end_col: usize,
         context: Option<&Context>,
+        mut deps: Option<&mut Vec<Dependency>>,
     ) -> Option<Vec<Vec<ResultData>>> {
         let is_self = match sheet_opt {
             Some(name) => name == &self.name,
@@ -3426,6 +3435,7 @@ impl Sheet {
         } else {
             context?.sheets.get(sheet_opt.as_ref()?)?
         };
+        let is_col_range = end_row == usize::MAX;
         let actual_end_row = if end_row == usize::MAX {
             source.row_count().saturating_sub(1)
         } else {
@@ -3439,11 +3449,38 @@ impl Sheet {
         if actual_end_row < start_row || actual_end_col < start_col {
             return Some(Vec::new());
         }
+        if let Some(deps_vec) = deps.as_deref_mut()
+            && is_col_range
+        {
+            for c in start_col..=actual_end_col {
+                if is_self {
+                    deps_vec.push(Dependency::LocalColumn(c));
+                } else {
+                    deps_vec.push(Dependency::RemoteColumn {
+                        sheet: source.name.clone(),
+                        col: c,
+                    });
+                }
+            }
+        }
         let mut grid = Vec::with_capacity(actual_end_row - start_row + 1);
         for r in start_row..=actual_end_row {
             let mut row = Vec::with_capacity(actual_end_col - start_col + 1);
             for c in start_col..=actual_end_col {
-                row.push(source.get_result_data(&CellRef::new(r, c)));
+                let cell_ref = CellRef::new(r, c);
+                if let Some(deps_vec) = deps.as_deref_mut()
+                    && !is_col_range
+                {
+                    if is_self {
+                        deps_vec.push(Dependency::Local(cell_ref));
+                    } else {
+                        deps_vec.push(Dependency::Remote {
+                            sheet: source.name.clone(),
+                            cell: cell_ref,
+                        });
+                    }
+                }
+                row.push(source.get_result_data(&cell_ref));
             }
             grid.push(row);
         }
@@ -3468,7 +3505,8 @@ impl Sheet {
             Some(v) => v,
             None => return Ok(ResultData::Error("#VALUE!".to_string())),
         };
-        let db = match self.materialize_range(&db_sheet, db_sr, db_sc, db_er, db_ec, context) {
+        let db = match self.materialize_range(&db_sheet, db_sr, db_sc, db_er, db_ec, context, None)
+        {
             Some(g) => g,
             None => return Ok(ResultData::Error("#REF!".to_string())),
         };
@@ -3479,6 +3517,7 @@ impl Sheet {
             crit_er,
             crit_ec,
             context,
+            None,
         ) {
             Some(g) => g,
             None => return Ok(ResultData::Error("#REF!".to_string())),
@@ -4445,7 +4484,13 @@ impl Sheet {
                             ))
                         } else {
                             match self.materialize_range(
-                                &sheet_opt, start_row, start_col, end_row, end_col, context,
+                                &sheet_opt,
+                                start_row,
+                                start_col,
+                                end_row,
+                                end_col,
+                                context,
+                                Some(deps),
                             ) {
                                 Some(grid) => {
                                     Ok(ResultData::List(grid.into_iter().flatten().collect()))
@@ -4500,7 +4545,13 @@ impl Sheet {
                     Ok(self.read_cell_with_deps(&sheet_opt, start_row, start_col, context, deps))
                 } else {
                     match self.materialize_range(
-                        &sheet_opt, start_row, start_col, end_row, end_col, context,
+                        &sheet_opt,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        context,
+                        Some(deps),
                     ) {
                         Some(grid) => Ok(ResultData::List(grid.into_iter().flatten().collect())),
                         None => Ok(ResultData::Error("#REF!".to_string())),

@@ -256,6 +256,24 @@ impl CalcState {
     }
 }
 
+struct PropagationState {
+    changed_by_sheet: Vec<HashSet<CellRef>>,
+    eval_seq: u64,
+    cell_eval_seq: Vec<HashMap<CellRef, u64>>,
+    sheet_change_seq: Vec<u64>,
+}
+
+impl PropagationState {
+    fn new(sheet_count: usize) -> Self {
+        Self {
+            changed_by_sheet: vec![HashSet::new(); sheet_count],
+            eval_seq: 0,
+            cell_eval_seq: vec![HashMap::new(); sheet_count],
+            sheet_change_seq: vec![0; sheet_count],
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WorkbookManager {
     pub sheets: Vec<Sheet>,
@@ -1040,17 +1058,13 @@ impl WorkbookManager {
         enable_macros: bool,
         sheet_order: &[String],
         sheet_id_to_idx: &HashMap<u64, usize>,
-        changed_by_sheet: &mut [HashSet<CellRef>],
+        prop: &mut PropagationState,
     ) {
         let max_passes = (self.sheets.len() * 4).max(16);
 
         for _pass in 0..max_passes {
             let mut any_committed = false;
-            for (i, sheet_changed) in changed_by_sheet
-                .iter_mut()
-                .enumerate()
-                .take(self.sheets.len())
-            {
+            for i in 0..self.sheets.len() {
                 if !self.sheets[i].has_dirty_cells() {
                     continue;
                 }
@@ -1084,8 +1098,16 @@ impl WorkbookManager {
                 };
 
                 if let Ok(details) = details {
+                    prop.eval_seq += 1;
+                    let seq = prop.eval_seq;
+                    for &cell in &details.updated_cells {
+                        prop.cell_eval_seq[i].insert(cell, seq);
+                    }
+                    if !details.changed_cells.is_empty() || !details.propagated_cells.is_empty() {
+                        prop.sheet_change_seq[i] = seq;
+                    }
                     self.calc_state.last_eval_count += details.eval_count;
-                    sheet_changed.extend(details.changed_cells);
+                    prop.changed_by_sheet[i].extend(details.changed_cells);
                     self.calc_state.apply_remote_diff(
                         sheet_id,
                         details.removed_remote_deps,
@@ -1136,7 +1158,7 @@ impl WorkbookManager {
             .enumerate()
             .map(|(idx, s)| (s.id, idx))
             .collect();
-        let mut changed_by_sheet: Vec<HashSet<CellRef>> = vec![HashSet::new(); self.sheets.len()];
+        let mut prop = PropagationState::new(self.sheets.len());
 
         self.calc_state.last_eval_count = 0;
 
@@ -1145,38 +1167,48 @@ impl WorkbookManager {
             for sheet in &mut self.sheets {
                 sheet.mark_all_dirty();
             }
-            self.propagate_dirty_sheets(
-                enable_macros,
-                &sheet_order,
-                &sheet_id_to_idx,
-                &mut changed_by_sheet,
-            );
+            self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
         } else if self.sheets.iter().any(|s| s.has_dirty_cells()) {
-            self.propagate_dirty_sheets(
-                enable_macros,
-                &sheet_order,
-                &sheet_id_to_idx,
-                &mut changed_by_sheet,
-            );
+            self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
         }
 
         if self.sheets.iter().any(|s| !s.volatile_cells.is_empty()) {
-            for sheet in &mut self.sheets {
-                sheet.mark_volatile_dirty();
+            let mut any_volatile_marked = false;
+            for i in 0..self.sheets.len() {
+                if self.sheets[i].volatile_cells.is_empty() {
+                    continue;
+                }
+                let latest_other_change = prop
+                    .sheet_change_seq
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &s)| s)
+                    .max()
+                    .unwrap_or(0);
+                let eval_map = &prop.cell_eval_seq[i];
+                if self.sheets[i].mark_volatile_dirty_where(|cell| match eval_map.get(&cell) {
+                    None => true,
+                    Some(&seq) => enable_macros && seq < latest_other_change,
+                }) {
+                    any_volatile_marked = true;
+                }
             }
-            self.propagate_dirty_sheets(
-                enable_macros,
-                &sheet_order,
-                &sheet_id_to_idx,
-                &mut changed_by_sheet,
-            );
+            if any_volatile_marked {
+                self.propagate_dirty_sheets(
+                    enable_macros,
+                    &sheet_order,
+                    &sheet_id_to_idx,
+                    &mut prop,
+                );
+            }
         }
 
         self.calc_state.graph_initialized = true;
         self.calc_state.last_fingerprint = Some(self.calc_fingerprint(enable_macros));
 
         let mut changed_cells = Vec::new();
-        for (idx, set) in changed_by_sheet.into_iter().enumerate() {
+        for (idx, set) in prop.changed_by_sheet.into_iter().enumerate() {
             if !set.is_empty() {
                 let mut cells: Vec<(usize, usize)> =
                     set.into_iter().map(|c| (c.row, c.col)).collect();
@@ -3389,6 +3421,48 @@ mod tests {
         assert!(r_mut.full_recalc);
         assert_cell_f64(&wb, 1, 10, 0, 35.0);
         assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_avoids_volatile_double_eval_and_tracks_indirect_chains() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_vba_module(
+            "ModUdf".to_string(),
+            VbaModuleKind::Standard,
+            "Public Function Triple(x)\nTriple = x * 3\nEnd Function\n".to_string(),
+            None,
+        )
+        .unwrap();
+        wb.set_cell(0, 0, 0, "7".to_string());
+        wb.set_cell(0, 1, 0, "=Triple(A1)".to_string());
+
+        let r1 = wb.evaluate_incremental_with_macros().unwrap();
+        let sheet_cells = wb.sheets[0].row_count() * wb.sheets[0].col_count();
+        assert_eq!(r1.evaluated_cells, sheet_cells);
+
+        wb.set_cell(0, 0, 0, "9".to_string());
+        let r2 = wb.evaluate_incremental_with_macros().unwrap();
+        assert!(!r2.full_recalc);
+        assert_eq!(r2.evaluated_cells, 2);
+        assert_cell_f64(&wb, 0, 1, 0, 27.0);
+
+        let mut wb_chain = WorkbookManager::new_empty().unwrap();
+        wb_chain.add_sheet("S2").unwrap();
+        wb_chain.add_sheet("S3").unwrap();
+        wb_chain.set_cell(0, 0, 0, "=SUM(INDIRECT(\"S2!A1:A2\"))".to_string());
+        wb_chain.set_cell(1, 0, 0, "=SUM(INDIRECT(\"S3!A1:A2\"))".to_string());
+        wb_chain.set_cell(2, 0, 0, "10".to_string());
+        wb_chain.set_cell(2, 1, 0, "5".to_string());
+
+        wb_chain.evaluate().unwrap();
+        assert_cell_f64(&wb_chain, 0, 0, 0, 15.0);
+
+        wb_chain.set_cell(2, 0, 0, "20".to_string());
+        let r_chain = wb_chain.evaluate_incremental().unwrap();
+        assert!(!r_chain.full_recalc);
+        assert_eq!(r_chain.evaluated_cells, 3);
+        assert_cell_f64(&wb_chain, 0, 0, 0, 25.0);
+        assert_matches_full_eval(&mut wb_chain);
     }
 
     #[test]
