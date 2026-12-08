@@ -257,7 +257,7 @@ impl CalcState {
 }
 
 struct PropagationState {
-    changed_by_sheet: Vec<HashSet<CellRef>>,
+    changed_initial_by_sheet: Vec<HashMap<CellRef, (ResultData, crate::core::CellType)>>,
     eval_seq: u64,
     cell_eval_seq: Vec<HashMap<CellRef, u64>>,
     sheet_change_seq: Vec<u64>,
@@ -266,7 +266,7 @@ struct PropagationState {
 impl PropagationState {
     fn new(sheet_count: usize) -> Self {
         Self {
-            changed_by_sheet: vec![HashSet::new(); sheet_count],
+            changed_initial_by_sheet: vec![HashMap::new(); sheet_count],
             eval_seq: 0,
             cell_eval_seq: vec![HashMap::new(); sheet_count],
             sheet_change_seq: vec![0; sheet_count],
@@ -1103,11 +1103,15 @@ impl WorkbookManager {
                     for &cell in &details.updated_cells {
                         prop.cell_eval_seq[i].insert(cell, seq);
                     }
-                    if !details.changed_cells.is_empty() || !details.propagated_cells.is_empty() {
+                    if !details.changed_initial.is_empty() || !details.propagated_cells.is_empty() {
                         prop.sheet_change_seq[i] = seq;
                     }
                     self.calc_state.last_eval_count += details.eval_count;
-                    prop.changed_by_sheet[i].extend(details.changed_cells);
+                    for (cell, snapshot) in details.changed_initial {
+                        prop.changed_initial_by_sheet[i]
+                            .entry(cell)
+                            .or_insert(snapshot);
+                    }
                     self.calc_state
                         .apply_remote_diff(sheet_id, details.remote_dep_ops);
                     let dependents = self
@@ -1206,13 +1210,24 @@ impl WorkbookManager {
         self.calc_state.last_fingerprint = Some(self.calc_fingerprint(enable_macros));
 
         let mut changed_cells = Vec::new();
-        for (idx, set) in prop.changed_by_sheet.into_iter().enumerate() {
-            if !set.is_empty() {
-                let mut cells: Vec<(usize, usize)> =
-                    set.into_iter().map(|c| (c.row, c.col)).collect();
+        for (idx, initial_map) in prop.changed_initial_by_sheet.into_iter().enumerate() {
+            let sheet = &self.sheets[idx];
+            let mut cells: Vec<(usize, usize)> = initial_map
+                .into_iter()
+                .filter_map(|(cell, (init_val, init_type))| {
+                    let final_val = sheet.get_result_data(&cell);
+                    let final_type = sheet.get_cell_type(&cell);
+                    if !init_val.exact_eq(&final_val) || init_type != final_type {
+                        Some((cell.row, cell.col))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !cells.is_empty() {
                 cells.sort_unstable();
                 changed_cells.push(SheetChangedCells {
-                    sheet: self.sheets[idx].name.clone(),
+                    sheet: sheet.name.clone(),
                     cells,
                 });
             }
@@ -3521,6 +3536,35 @@ mod tests {
         assert!(!r.full_recalc);
         assert_eq!(r.evaluated_cells, 1);
         assert_cell_f64(&wb, 0, 0, 0, 99.0);
+    }
+
+    #[test]
+    fn incremental_eval_report_excludes_cells_that_oscillate_back_to_original_value() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=A1-Sheet2!A1".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!A1".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 1, 0.0);
+
+        wb.set_cell(0, 0, 0, "20".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_cell_f64(&wb, 0, 0, 1, 0.0);
+        assert_eq!(
+            r.changed_cells,
+            vec![
+                SheetChangedCells {
+                    sheet: "Sheet1".to_string(),
+                    cells: vec![(0, 0)],
+                },
+                SheetChangedCells {
+                    sheet: "Sheet2".to_string(),
+                    cells: vec![(0, 0)],
+                },
+            ]
+        );
     }
 
     #[test]

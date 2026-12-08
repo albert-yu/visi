@@ -21,7 +21,7 @@ pub(crate) enum RemoteDepOp {
 #[derive(Default)]
 pub(crate) struct CommitDetails {
     pub(crate) updated_cells: HashSet<CellRef>,
-    pub(crate) changed_cells: HashSet<CellRef>,
+    pub(crate) changed_initial: HashMap<CellRef, (ResultData, CellType)>,
     pub(crate) propagated_cells: HashSet<CellRef>,
     pub(crate) remote_dep_ops: Vec<RemoteDepOp>,
     pub(crate) eval_count: usize,
@@ -1026,6 +1026,13 @@ impl Sheet {
         }
 
         let value_changed = !old_val.exact_eq(&result) || old_type != final_cell_type;
+        if value_changed {
+            state
+                .details
+                .changed_initial
+                .entry(cell_ref)
+                .or_insert((old_val, old_type));
+        }
 
         if let Some(col) = self.columns.get_mut(cell_ref.col)
             && cell_ref.row < col.data.len()
@@ -1153,9 +1160,6 @@ impl Sheet {
 
                     let is_initial = initial_dirty_set.remove(&cell_ref);
                     let value_changed = self.commit_single_cell(cell_ref, &mut state);
-                    if value_changed {
-                        state.details.changed_cells.insert(cell_ref);
-                    }
                     if value_changed || is_initial {
                         state.details.propagated_cells.insert(cell_ref);
                         self.for_each_local_dependent(cell_ref, |dep| {
@@ -1219,9 +1223,6 @@ impl Sheet {
                 let is_initial = initial_dirty_set.remove(&cell_ref);
                 let value_changed = self.commit_single_cell(cell_ref, &mut state);
 
-                if value_changed {
-                    state.details.changed_cells.insert(cell_ref);
-                }
                 if value_changed || is_initial {
                     state.details.propagated_cells.insert(cell_ref);
                     self.for_each_local_dependent(cell_ref, |dep| {
