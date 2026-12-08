@@ -13,6 +13,7 @@ use super::cell::{
 use super::column::DataColumn;
 use super::result_data::ResultData;
 
+#[derive(Default)]
 pub(crate) struct CommitDetails {
     pub(crate) updated_cells: HashSet<CellRef>,
     pub(crate) changed_cells: HashSet<CellRef>,
@@ -20,6 +21,13 @@ pub(crate) struct CommitDetails {
     pub(crate) removed_remote_deps: Vec<(Dependency, CellRef)>,
     pub(crate) added_remote_deps: Vec<(Dependency, CellRef)>,
     pub(crate) eval_count: usize,
+}
+
+struct CommitState<'a> {
+    context: Option<&'a Context<'a>>,
+    vba_udfs: Option<HashSet<String>>,
+    compile_meta: Option<Vec<crate::core::parser::SheetCompileMeta>>,
+    details: CommitDetails,
 }
 
 fn is_volatile_function_name(name: &str, vba_udfs: Option<&HashSet<String>>) -> bool {
@@ -739,17 +747,7 @@ impl Sheet {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn commit_single_cell(
-        &mut self,
-        cell_ref: CellRef,
-        context: Option<&Context>,
-        vba_udfs: Option<&HashSet<String>>,
-        compile_meta: &mut Option<Vec<crate::core::parser::SheetCompileMeta>>,
-        updated_cells: &mut HashSet<CellRef>,
-        removed_remote_deps: &mut Vec<(Dependency, CellRef)>,
-        added_remote_deps: &mut Vec<(Dependency, CellRef)>,
-    ) -> bool {
+    fn commit_single_cell(&mut self, cell_ref: CellRef, state: &mut CommitState<'_>) -> bool {
         let old_val = self.get_result_data(&cell_ref);
         let old_type = self.get_cell_type(&cell_ref);
 
@@ -764,8 +762,8 @@ impl Sheet {
             let is_formula = self
                 .get_src_str_ref(&cell_ref)
                 .is_some_and(|s| s.starts_with('='));
-            if is_formula && compile_meta.is_none() {
-                *compile_meta = Some(self.get_compile_meta(context));
+            if is_formula && state.compile_meta.is_none() {
+                state.compile_meta = Some(self.get_compile_meta(state.context));
             }
             let src = self.get_src_str_ref(&cell_ref).unwrap_or("");
             if !src.starts_with('=') && cell_type_hint == CellType::String {
@@ -864,23 +862,23 @@ impl Sheet {
                 };
                 (res, vec![], None, c_type, false)
             } else {
-                let meta = compile_meta.as_deref().unwrap_or(&[]);
+                let meta = state.compile_meta.as_deref().unwrap_or(&[]);
                 let compiled = crate::core::parser::compile_formula_with_info(src, meta);
                 let eval_src = crate::core::parser::serialize_formula_with_info(&compiled, meta);
                 let (res, deps, is_volatile) = match eval_src.strip_prefix('=') {
                     Some(body) => match self.eval_excel_with_volatility(
                         body,
-                        context,
+                        state.context,
                         Some(cell_ref.row),
                         Some(cell_ref.col),
-                        vba_udfs,
+                        state.vba_udfs.as_ref(),
                     ) {
                         Ok(r) => r,
                         Err(e) => (ResultData::Error(e.to_string()), vec![], false),
                     },
                     None => match self.eval_with_row(
                         &eval_src,
-                        context,
+                        state.context,
                         Some(cell_ref.row),
                         Some(cell_ref.col),
                     ) {
@@ -944,7 +942,7 @@ impl Sheet {
                     provider,
                     Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
                 ) {
-                    removed_remote_deps.push((provider, cell_ref));
+                    state.details.removed_remote_deps.push((provider, cell_ref));
                 }
             }
         }
@@ -957,7 +955,10 @@ impl Sheet {
                         provider,
                         Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
                     ) {
-                        added_remote_deps.push((provider.clone(), cell_ref));
+                        state
+                            .details
+                            .added_remote_deps
+                            .push((provider.clone(), cell_ref));
                     }
                     self.dependencies
                         .entry(provider)
@@ -999,7 +1000,7 @@ impl Sheet {
         {
             col.cell_types[cell_ref.row] = final_cell_type;
             col.data.set(cell_ref.row, result);
-            updated_cells.insert(cell_ref);
+            state.details.updated_cells.insert(cell_ref);
         }
 
         value_changed
@@ -1011,18 +1012,14 @@ impl Sheet {
     ) -> Result<CommitDetails, EngineError> {
         let mut initial_dirty: Vec<CellRef> = Vec::new();
         let mut initial_dirty_set: HashSet<CellRef> = HashSet::new();
-        let mut updated_cells: HashSet<CellRef> = HashSet::new();
-        let mut changed_cells: HashSet<CellRef> = HashSet::new();
-        let mut propagated_cells: HashSet<CellRef> = HashSet::new();
-        let mut removed_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
-        let mut added_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
+        let mut details = CommitDetails::default();
 
         for (col_idx, col_data) in self.columns.iter_mut().enumerate() {
             for row_idx in &col_data.dirty_indices {
                 let cell = CellRef::new(*row_idx, col_idx);
                 if initial_dirty_set.insert(cell) {
                     initial_dirty.push(cell);
-                    updated_cells.insert(cell);
+                    details.updated_cells.insert(cell);
                 }
             }
             col_data.dirty_indices.clear();
@@ -1030,14 +1027,7 @@ impl Sheet {
 
         let initial_queue_len = initial_dirty.len();
         if initial_queue_len == 0 {
-            return Ok(CommitDetails {
-                updated_cells,
-                changed_cells,
-                propagated_cells,
-                removed_remote_deps,
-                added_remote_deps,
-                eval_count: 0,
-            });
+            return Ok(details);
         }
 
         let vba_udfs: Option<HashSet<String>> = context.and_then(|c| c.vba_project).map(|p| {
@@ -1046,6 +1036,12 @@ impl Sheet {
                 .map(|n| n.to_ascii_uppercase())
                 .collect()
         });
+        let mut state = CommitState {
+            context,
+            vba_udfs,
+            compile_meta: None,
+            details,
+        };
 
         let start_commit = Instant::now();
         log::info!(
@@ -1055,7 +1051,6 @@ impl Sheet {
         );
         let max_ops = 10000.max(initial_queue_len * 3);
         let mut ops = 0usize;
-        let mut compile_meta: Option<Vec<crate::core::parser::SheetCompileMeta>> = None;
         let mut last_log_time = Instant::now();
 
         let mut queue: VecDeque<CellRef> = VecDeque::new();
@@ -1121,20 +1116,12 @@ impl Sheet {
                     }
 
                     let is_initial = initial_dirty_set.contains(&cell_ref);
-                    let value_changed = self.commit_single_cell(
-                        cell_ref,
-                        context,
-                        vba_udfs.as_ref(),
-                        &mut compile_meta,
-                        &mut updated_cells,
-                        &mut removed_remote_deps,
-                        &mut added_remote_deps,
-                    );
+                    let value_changed = self.commit_single_cell(cell_ref, &mut state);
                     if value_changed {
-                        changed_cells.insert(cell_ref);
+                        state.details.changed_cells.insert(cell_ref);
                     }
                     if value_changed || is_initial {
-                        propagated_cells.insert(cell_ref);
+                        state.details.propagated_cells.insert(cell_ref);
                         self.for_each_local_dependent(cell_ref, |dep| {
                             if processed_in_topo.contains(&dep) || !reachable.contains(&dep) {
                                 if queue_set.insert(dep) {
@@ -1191,21 +1178,13 @@ impl Sheet {
             }
 
             let is_initial = initial_dirty_set.contains(&cell_ref);
-            let value_changed = self.commit_single_cell(
-                cell_ref,
-                context,
-                vba_udfs.as_ref(),
-                &mut compile_meta,
-                &mut updated_cells,
-                &mut removed_remote_deps,
-                &mut added_remote_deps,
-            );
+            let value_changed = self.commit_single_cell(cell_ref, &mut state);
 
             if value_changed {
-                changed_cells.insert(cell_ref);
+                state.details.changed_cells.insert(cell_ref);
             }
             if value_changed || is_initial {
-                propagated_cells.insert(cell_ref);
+                state.details.propagated_cells.insert(cell_ref);
                 self.for_each_local_dependent(cell_ref, |dep| {
                     if queue_set.insert(dep) {
                         queue.push_back(dep);
@@ -1222,14 +1201,8 @@ impl Sheet {
                 start_commit.elapsed()
             );
         }
-        Ok(CommitDetails {
-            updated_cells,
-            changed_cells,
-            propagated_cells,
-            removed_remote_deps,
-            added_remote_deps,
-            eval_count: ops,
-        })
+        state.details.eval_count = ops;
+        Ok(state.details)
     }
 
     /// Evaluates cell source text without storing it, as
