@@ -16,7 +16,9 @@ use crate::core::{
     validate_vba_module_name,
 };
 use crate::{Error, ObjectKind};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Seek, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::ops::{Deref, DerefMut};
@@ -118,9 +120,173 @@ impl IncrementalWriteReport {
     }
 }
 
+#[doc = "Changed cell coordinates on a single worksheet."]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SheetChangedCells {
+    #[doc = "Name of the worksheet."]
+    pub sheet: String,
+    #[doc = "Sorted 0-based (row, col) coordinates whose evaluated value or type changed."]
+    pub cells: Vec<(usize, usize)>,
+}
+
+#[doc = "Summary of a workbook evaluation pass."]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvalReport {
+    #[doc = "Whether a full workbook recalculation was performed."]
+    pub full_recalc: bool,
+    #[doc = "Total number of cell evaluations executed."]
+    pub evaluated_cells: usize,
+    #[doc = "Changed cells grouped by worksheet."]
+    pub changed_cells: Vec<SheetChangedCells>,
+}
+
+impl EvalReport {
+    #[doc = "Returns whether any cell's evaluated value or type changed."]
+    pub fn has_changes(&self) -> bool {
+        self.changed_cells.iter().any(|s| !s.cells.is_empty())
+    }
+
+    #[doc = "Returns the total number of changed cells across all worksheets."]
+    pub fn changed_cell_count(&self) -> usize {
+        self.changed_cells.iter().map(|s| s.cells.len()).sum()
+    }
+}
+
 pub(crate) enum SourcePackage {
     Xlsx(crate::core::xlsx::patch::OoxmlSourceState),
     Xlsb(crate::core::xlsb::patch::XlsbSourceState),
+}
+
+#[derive(Default)]
+pub(crate) struct CalcState {
+    graph_initialized: bool,
+    last_fingerprint: Option<u64>,
+    remote_cell_deps: HashMap<(String, CellRef), HashSet<(u64, CellRef)>>,
+    remote_col_deps: HashMap<(String, usize), HashSet<(u64, CellRef)>>,
+    col_count_dependents: HashSet<(u64, CellRef)>,
+    last_col_counts: Vec<(u64, usize)>,
+    last_eval_count: usize,
+}
+
+impl CalcState {
+    fn clear(&mut self) {
+        self.graph_initialized = false;
+        self.last_fingerprint = None;
+        self.remote_cell_deps.clear();
+        self.remote_col_deps.clear();
+        self.col_count_dependents.clear();
+        self.last_col_counts.clear();
+    }
+
+    fn apply_col_count_updates(&mut self, dependent_sheet_id: u64, updates: Vec<(CellRef, bool)>) {
+        for (cell, depends) in updates {
+            if depends {
+                self.col_count_dependents.insert((dependent_sheet_id, cell));
+            } else {
+                self.col_count_dependents
+                    .remove(&(dependent_sheet_id, cell));
+            }
+        }
+    }
+
+    fn apply_remote_diff(
+        &mut self,
+        dependent_sheet_id: u64,
+        ops: Vec<crate::core::engine::sheet::RemoteDepOp>,
+    ) {
+        use crate::core::engine::sheet::RemoteDepOp;
+        for op in ops {
+            match op {
+                RemoteDepOp::Remove(dep, cell) => match dep {
+                    Dependency::Remote {
+                        sheet,
+                        cell: provider_cell,
+                    } => {
+                        let key = (sheet.to_ascii_lowercase(), provider_cell);
+                        if let Some(set) = self.remote_cell_deps.get_mut(&key) {
+                            set.remove(&(dependent_sheet_id, cell));
+                            if set.is_empty() {
+                                self.remote_cell_deps.remove(&key);
+                            }
+                        }
+                    }
+                    Dependency::RemoteColumn { sheet, col } => {
+                        let key = (sheet.to_ascii_lowercase(), col);
+                        if let Some(set) = self.remote_col_deps.get_mut(&key) {
+                            set.remove(&(dependent_sheet_id, cell));
+                            if set.is_empty() {
+                                self.remote_col_deps.remove(&key);
+                            }
+                        }
+                    }
+                    Dependency::Local(_) | Dependency::LocalColumn(_) => {}
+                },
+                RemoteDepOp::Add(dep, cell) => match dep {
+                    Dependency::Remote {
+                        sheet,
+                        cell: provider_cell,
+                    } => {
+                        let key = (sheet.to_ascii_lowercase(), provider_cell);
+                        self.remote_cell_deps
+                            .entry(key)
+                            .or_default()
+                            .insert((dependent_sheet_id, cell));
+                    }
+                    Dependency::RemoteColumn { sheet, col } => {
+                        let key = (sheet.to_ascii_lowercase(), col);
+                        self.remote_col_deps
+                            .entry(key)
+                            .or_default()
+                            .insert((dependent_sheet_id, cell));
+                    }
+                    Dependency::Local(_) | Dependency::LocalColumn(_) => {}
+                },
+            }
+        }
+    }
+
+    fn collect_dependents(
+        &self,
+        provider_sheet_lower: &str,
+        updated_cells: &HashSet<CellRef>,
+    ) -> Vec<(u64, CellRef)> {
+        let mut out = Vec::new();
+        let mut seen_cols: HashSet<usize> = HashSet::new();
+        for &cell in updated_cells {
+            if let Some(deps) = self
+                .remote_cell_deps
+                .get(&(provider_sheet_lower.to_string(), cell))
+            {
+                out.extend(deps.iter().copied());
+            }
+            if seen_cols.insert(cell.col)
+                && let Some(deps) = self
+                    .remote_col_deps
+                    .get(&(provider_sheet_lower.to_string(), cell.col))
+            {
+                out.extend(deps.iter().copied());
+            }
+        }
+        out
+    }
+}
+
+struct PropagationState {
+    changed_initial_by_sheet: Vec<HashMap<CellRef, (ResultData, crate::core::CellType)>>,
+    eval_seq: u64,
+    cell_eval_seq: Vec<HashMap<CellRef, u64>>,
+    sheet_change_seq: Vec<u64>,
+}
+
+impl PropagationState {
+    fn new(sheet_count: usize) -> Self {
+        Self {
+            changed_initial_by_sheet: vec![HashMap::new(); sheet_count],
+            eval_seq: 0,
+            cell_eval_seq: vec![HashMap::new(); sheet_count],
+            sheet_change_seq: vec![0; sheet_count],
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,6 +306,8 @@ pub struct WorkbookManager {
     pub date1904: bool,
 
     pub(crate) source_package: Option<SourcePackage>,
+
+    pub(crate) calc_state: CalcState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -298,6 +466,7 @@ impl WorkbookManager {
             locale,
             date1904,
             source_package,
+            calc_state: CalcState::default(),
         })
     }
 
@@ -541,6 +710,7 @@ impl WorkbookManager {
             locale,
             date1904: false,
             source_package: None,
+            calc_state: CalcState::default(),
         })
     }
 
@@ -569,6 +739,7 @@ impl WorkbookManager {
                 let name = self.sheets[index].name.clone();
                 let id = self.sheets[index].id;
                 self.sheets[index] = parse_csv_sheet(buffer, &name, Some(id), &self.locale)?;
+                self.calc_state.clear();
                 Ok(index)
             }
             (None, false) => {
@@ -590,6 +761,7 @@ impl WorkbookManager {
             locale,
             date1904: false,
             source_package: None,
+            calc_state: CalcState::default(),
         };
         wb.add_sheet("Sheet1")?;
         Ok(wb)
@@ -748,11 +920,35 @@ impl WorkbookManager {
     }
 
     pub fn evaluate(&mut self) -> crate::Result<()> {
-        self.evaluate_inner(false)
+        self.evaluate_inner(false, false)?;
+        Ok(())
+    }
+
+    pub fn evaluate_full(&mut self) -> crate::Result<()> {
+        self.evaluate_inner(false, true)?;
+        Ok(())
     }
 
     pub fn evaluate_with_macros(&mut self) -> crate::Result<()> {
-        self.evaluate_inner(true)
+        self.evaluate_inner(true, false)?;
+        Ok(())
+    }
+
+    pub fn evaluate_with_macros_full(&mut self) -> crate::Result<()> {
+        self.evaluate_inner(true, true)?;
+        Ok(())
+    }
+
+    pub fn evaluate_incremental(&mut self) -> crate::Result<EvalReport> {
+        self.evaluate_inner(false, false)
+    }
+
+    pub fn evaluate_incremental_with_macros(&mut self) -> crate::Result<EvalReport> {
+        self.evaluate_inner(true, false)
+    }
+
+    pub fn invalidate_calc_cache(&mut self) {
+        self.calc_state.clear();
     }
 
     pub fn referenced_vba_udfs(&self) -> Vec<String> {
@@ -783,43 +979,308 @@ impl WorkbookManager {
         found.into_iter().collect()
     }
 
-    fn evaluate_inner(&mut self, enable_macros: bool) -> crate::Result<()> {
-        if self.sheets.is_empty() {
-            return Ok(());
+    fn calc_fingerprint(&self, enable_macros: bool) -> u64 {
+        let mut h = DefaultHasher::new();
+        enable_macros.hash(&mut h);
+        self.date1904.hash(&mut h);
+        self.locale.code.hash(&mut h);
+        format!("{:?}", self.locale.date_order).hash(&mut h);
+        self.locale.primary_date_sep.hash(&mut h);
+        self.locale.lcid.hash(&mut h);
+        self.locale.two_digit_year_pivot.hash(&mut h);
+        self.locale.default_year.hash(&mut h);
+
+        self.sheets.len().hash(&mut h);
+        for sheet in &self.sheets {
+            sheet.id.hash(&mut h);
+            sheet.name.hash(&mut h);
+            sheet.date1904.hash(&mut h);
+            sheet.structural_epoch.hash(&mut h);
+            sheet.tables.len().hash(&mut h);
+            for t in &sheet.tables {
+                t.id.hash(&mut h);
+                t.name.hash(&mut h);
+                t.sheet_id.hash(&mut h);
+                t.start_row.hash(&mut h);
+                t.start_col.hash(&mut h);
+                t.end_row.hash(&mut h);
+                t.end_col.hash(&mut h);
+                t.has_header_row.hash(&mut h);
+                t.has_totals_row.hash(&mut h);
+                t.has_insert_row.hash(&mut h);
+                t.columns.hash(&mut h);
+            }
         }
+
+        self.defined_names.len().hash(&mut h);
+        for dn in &self.defined_names {
+            dn.name.hash(&mut h);
+            dn.formula.hash(&mut h);
+            dn.local_sheet_id.hash(&mut h);
+        }
+
+        self.pivot_tables.len().hash(&mut h);
+        for pt in &self.pivot_tables {
+            pt.id.hash(&mut h);
+            pt.name.hash(&mut h);
+            pt.dest_sheet_id.hash(&mut h);
+            pt.dest_row.hash(&mut h);
+            pt.dest_col.hash(&mut h);
+            pt.grand_totals_row.hash(&mut h);
+            pt.grand_totals_col.hash(&mut h);
+            pt.last_output_end_row.hash(&mut h);
+            pt.last_output_end_col.hash(&mut h);
+            format!("{:?}", pt.source).hash(&mut h);
+            pt.row_fields.len().hash(&mut h);
+            for f in &pt.row_fields {
+                f.column.hash(&mut h);
+                f.subtotal.hash(&mut h);
+            }
+            pt.col_fields.len().hash(&mut h);
+            for f in &pt.col_fields {
+                f.column.hash(&mut h);
+                f.subtotal.hash(&mut h);
+            }
+            pt.value_fields.len().hash(&mut h);
+            for f in &pt.value_fields {
+                f.column.hash(&mut h);
+                format!("{:?}", f.aggregation).hash(&mut h);
+                f.custom_name.hash(&mut h);
+            }
+            pt.filter_fields.len().hash(&mut h);
+            for f in &pt.filter_fields {
+                f.column.hash(&mut h);
+                f.selected_values.hash(&mut h);
+                f.multiple_selection.hash(&mut h);
+            }
+        }
+
+        if enable_macros && let Some(vba) = &self.vba_project {
+            vba.modules.len().hash(&mut h);
+            for m in &vba.modules {
+                m.name.hash(&mut h);
+                format!("{:?}", m.kind).hash(&mut h);
+                m.source.hash(&mut h);
+                m.bound_sheet_id.hash(&mut h);
+            }
+        }
+
+        h.finish()
+    }
+
+    fn propagate_dirty_sheets(
+        &mut self,
+        enable_macros: bool,
+        sheet_order: &[String],
+        sheet_id_to_idx: &HashMap<u64, usize>,
+        prop: &mut PropagationState,
+    ) {
+        let max_passes = (self.sheets.len() * 4).max(16);
+
+        for _pass in 0..max_passes {
+            let mut any_committed = false;
+            for i in 0..self.sheets.len() {
+                if !self.sheets[i].has_dirty_cells() {
+                    continue;
+                }
+                any_committed = true;
+
+                let sheet_id = self.sheets[i].id;
+                let sheet_name_lower = self.sheets[i].name.to_ascii_lowercase();
+                let vba_ref = if enable_macros {
+                    self.vba_project.as_ref()
+                } else {
+                    None
+                };
+
+                let details = {
+                    let (left, right) = self.sheets.split_at_mut(i);
+                    let (target_sheet, right_tail) = right.split_first_mut().unwrap();
+
+                    let mut context = Context::new();
+                    for s in left.iter() {
+                        context.add_table(s.name.clone(), s);
+                    }
+                    for s in right_tail.iter() {
+                        context.add_table(s.name.clone(), s);
+                    }
+                    context.pivot_tables = &self.pivot_tables;
+                    context.defined_names = &self.defined_names;
+                    context.sheet_order = sheet_order.to_vec();
+                    context.vba_project = vba_ref;
+
+                    target_sheet.commit_with_details(Some(&context))
+                };
+
+                if let Ok(details) = details {
+                    prop.eval_seq += 1;
+                    let seq = prop.eval_seq;
+                    for &cell in &details.updated_cells {
+                        prop.cell_eval_seq[i].insert(cell, seq);
+                    }
+                    if !details.changed_initial.is_empty() || !details.propagated_cells.is_empty() {
+                        prop.sheet_change_seq[i] = seq;
+                    }
+                    self.calc_state.last_eval_count += details.eval_count;
+                    for (cell, snapshot) in details.changed_initial {
+                        prop.changed_initial_by_sheet[i]
+                            .entry(cell)
+                            .or_insert(snapshot);
+                    }
+                    self.calc_state
+                        .apply_remote_diff(sheet_id, details.remote_dep_ops);
+                    self.calc_state
+                        .apply_col_count_updates(sheet_id, details.col_count_dep_updates);
+                    let dependents = self
+                        .calc_state
+                        .collect_dependents(&sheet_name_lower, &details.propagated_cells);
+                    for (dep_sheet_id, dep_cell) in dependents {
+                        if let Some(&dep_idx) = sheet_id_to_idx.get(&dep_sheet_id)
+                            && dep_idx != i
+                        {
+                            self.sheets[dep_idx].mark_cell_dirty(dep_cell);
+                        }
+                    }
+                }
+            }
+
+            if !any_committed || !self.sheets.iter().any(|s| s.has_dirty_cells()) {
+                break;
+            }
+        }
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        enable_macros: bool,
+        force_full: bool,
+    ) -> crate::Result<EvalReport> {
+        if self.sheets.is_empty() {
+            self.calc_state.clear();
+            return Ok(EvalReport {
+                full_recalc: force_full,
+                evaluated_cells: 0,
+                changed_cells: Vec::new(),
+            });
+        }
+
+        let fingerprint = self.calc_fingerprint(enable_macros);
+        let needs_full = force_full
+            || !self.calc_state.graph_initialized
+            || self.calc_state.last_fingerprint != Some(fingerprint);
 
         let sheet_order: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
-        let vba_ref = if enable_macros {
-            self.vba_project.as_ref()
-        } else {
-            None
-        };
+        let sheet_id_to_idx: HashMap<u64, usize> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.id, idx))
+            .collect();
+        let mut prop = PropagationState::new(self.sheets.len());
 
-        for _pass in 0..3 {
+        self.calc_state.last_eval_count = 0;
+
+        if needs_full {
+            self.calc_state.clear();
             for sheet in &mut self.sheets {
+                sheet.prune_out_of_bounds_dependencies();
                 sheet.mark_all_dirty();
             }
-            for i in 0..self.sheets.len() {
-                let (left, right) = self.sheets.split_at_mut(i);
-                let (target_sheet, right_tail) = right.split_first_mut().unwrap();
-
-                let mut context = Context::new();
-                for s in left.iter() {
-                    context.add_table(s.name.clone(), s);
+            self.propagate_dirty_sheets(enable_macros, &sheet_order, &sheet_id_to_idx, &mut prop);
+        } else {
+            let current_col_counts: Vec<(u64, usize)> =
+                self.sheets.iter().map(|s| (s.id, s.col_count())).collect();
+            if current_col_counts != self.calc_state.last_col_counts
+                && !self.calc_state.col_count_dependents.is_empty()
+            {
+                let deps: Vec<(u64, CellRef)> = self
+                    .calc_state
+                    .col_count_dependents
+                    .iter()
+                    .copied()
+                    .collect();
+                for (dep_sheet_id, dep_cell) in deps {
+                    if let Some(&dep_idx) = sheet_id_to_idx.get(&dep_sheet_id) {
+                        self.sheets[dep_idx].mark_cell_dirty(dep_cell);
+                    }
                 }
-                for s in right_tail.iter() {
-                    context.add_table(s.name.clone(), s);
-                }
-                context.pivot_tables = &self.pivot_tables;
-                context.defined_names = &self.defined_names;
-                context.sheet_order = sheet_order.clone();
-                context.vba_project = vba_ref;
-
-                let _ = target_sheet.commit(Some(&context));
+            }
+            if self.sheets.iter().any(|s| s.has_dirty_cells()) {
+                self.propagate_dirty_sheets(
+                    enable_macros,
+                    &sheet_order,
+                    &sheet_id_to_idx,
+                    &mut prop,
+                );
             }
         }
 
-        Ok(())
+        if self.sheets.iter().any(|s| !s.volatile_cells.is_empty()) {
+            let mut any_volatile_marked = false;
+            for i in 0..self.sheets.len() {
+                if self.sheets[i].volatile_cells.is_empty() {
+                    continue;
+                }
+                let latest_other_change = prop
+                    .sheet_change_seq
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &s)| s)
+                    .max()
+                    .unwrap_or(0);
+                let eval_map = &prop.cell_eval_seq[i];
+                if self.sheets[i].mark_volatile_dirty_where(|cell| match eval_map.get(&cell) {
+                    None => true,
+                    Some(&seq) => enable_macros && seq < latest_other_change,
+                }) {
+                    any_volatile_marked = true;
+                }
+            }
+            if any_volatile_marked {
+                self.propagate_dirty_sheets(
+                    enable_macros,
+                    &sheet_order,
+                    &sheet_id_to_idx,
+                    &mut prop,
+                );
+            }
+        }
+
+        self.calc_state.graph_initialized = true;
+        self.calc_state.last_fingerprint = Some(self.calc_fingerprint(enable_macros));
+        self.calc_state.last_col_counts =
+            self.sheets.iter().map(|s| (s.id, s.col_count())).collect();
+
+        let mut changed_cells = Vec::new();
+        for (idx, initial_map) in prop.changed_initial_by_sheet.into_iter().enumerate() {
+            let sheet = &self.sheets[idx];
+            let mut cells: Vec<(usize, usize)> = initial_map
+                .into_iter()
+                .filter_map(|(cell, (init_val, init_type))| {
+                    let final_val = sheet.get_result_data(&cell);
+                    let final_type = sheet.get_cell_type(&cell);
+                    if !init_val.exact_eq(&final_val) || init_type != final_type {
+                        Some((cell.row, cell.col))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !cells.is_empty() {
+                cells.sort_unstable();
+                changed_cells.push(SheetChangedCells {
+                    sheet: sheet.name.clone(),
+                    cells,
+                });
+            }
+        }
+
+        Ok(EvalReport {
+            full_recalc: needs_full,
+            evaluated_cells: self.calc_state.last_eval_count,
+            changed_cells,
+        })
     }
 
     pub(crate) fn call_worksheet_function(
@@ -1261,6 +1722,8 @@ impl WorkbookManager {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: self.locale.clone(),
         };
@@ -1885,6 +2348,7 @@ impl WorkbookManager {
     }
 
     pub fn refresh_pivot_table(&mut self, pivot_name: &str) -> crate::Result<()> {
+        self.calc_state.clear();
         let idx = self.find_pivot_table_index(pivot_name)?;
         let pivot = self.pivot_tables[idx].clone();
         let dest_idx = self
@@ -2570,5 +3034,651 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_matches_full_eval(wb: &mut WorkbookManager) {
+        let mut snapshot = Vec::new();
+        for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+            for r in 0..sheet.row_count() {
+                for c in 0..sheet.col_count() {
+                    let cell = CellRef::new(r, c);
+                    snapshot.push((
+                        s_idx,
+                        cell,
+                        format!("{:?}", sheet.get_result_data(&cell)),
+                        sheet.get_cell_type(&cell),
+                    ));
+                }
+            }
+        }
+        wb.evaluate_full().unwrap();
+        for (s_idx, cell, expected_val, expected_type) in snapshot {
+            assert_eq!(
+                format!("{:?}", wb.sheets[s_idx].get_result_data(&cell)),
+                expected_val,
+                "value mismatch at sheet {s_idx} cell {cell:?}"
+            );
+            assert_eq!(
+                wb.sheets[s_idx].get_cell_type(&cell),
+                expected_type,
+                "type mismatch at sheet {s_idx} cell {cell:?}"
+            );
+        }
+    }
+
+    fn assert_cell_f64(wb: &WorkbookManager, sheet: usize, row: usize, col: usize, expected: f64) {
+        let actual = match wb.sheets[sheet].get_result_data(&CellRef::new(row, col)) {
+            ResultData::Float(v) => v,
+            ResultData::Integer(v) => v as f64,
+            other => panic!("expected numeric value at ({sheet}, {row}, {col}), got {other:?}"),
+        };
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "expected {expected} at ({sheet}, {row}, {col}), got {actual}"
+        );
+    }
+
+    #[test]
+    fn incremental_eval_propagates_deep_reverse_cross_sheet_chain() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("S2").unwrap();
+        wb.add_sheet("S3").unwrap();
+        wb.add_sheet("S4").unwrap();
+        wb.add_sheet("S5").unwrap();
+
+        wb.set_cell(0, 0, 0, "=S2!A1+1".to_string());
+        wb.set_cell(1, 0, 0, "=S3!A1+1".to_string());
+        wb.set_cell(2, 0, 0, "=S4!A1+1".to_string());
+        wb.set_cell(3, 0, 0, "=S5!A1+1".to_string());
+        wb.set_cell(4, 0, 0, "10".to_string());
+
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 14.0);
+        assert!(wb.calc_state.graph_initialized);
+
+        wb.set_cell(4, 0, 0, "100".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 104.0);
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_propagates_remote_column_and_3d_refs() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("S2").unwrap();
+        wb.add_sheet("S3").unwrap();
+        wb.add_sheet("Summary").unwrap();
+
+        wb.set_cell(0, 0, 0, "5".to_string());
+        wb.set_cell(1, 0, 0, "10".to_string());
+        wb.set_cell(1, 1, 0, "15".to_string());
+        wb.set_cell(2, 0, 0, "20".to_string());
+
+        wb.set_cell(3, 0, 0, "=SUM(S2!A:A)".to_string());
+        wb.set_cell(3, 1, 0, "=SUM(Sheet1:S3!A1)".to_string());
+
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 3, 0, 0, 25.0);
+        assert_cell_f64(&wb, 3, 1, 0, 35.0);
+
+        wb.set_cell(1, 2, 0, "7".to_string());
+        wb.set_cell(1, 0, 0, "30".to_string());
+        wb.evaluate().unwrap();
+
+        assert_cell_f64(&wb, 3, 0, 0, 52.0);
+        assert_cell_f64(&wb, 3, 1, 0, 55.0);
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_recomputes_volatile_indirect_and_rand() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Data").unwrap();
+
+        wb.set_cell(0, 0, 0, "=SUM(INDIRECT(\"Data!A1:A2\"))".to_string());
+        wb.set_cell(0, 1, 0, "=RAND()".to_string());
+        wb.set_cell(1, 0, 0, "10".to_string());
+        wb.set_cell(1, 1, 0, "20".to_string());
+        wb.set_cell(1, 2, 0, "=Sheet1!A2*2".to_string());
+
+        wb.evaluate().unwrap();
+        assert!(wb.sheets[0].volatile_cells.contains(&CellRef::new(0, 0)));
+        assert!(wb.sheets[0].volatile_cells.contains(&CellRef::new(1, 0)));
+        assert_cell_f64(&wb, 0, 0, 0, 30.0);
+
+        wb.set_cell(1, 1, 0, "50".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 60.0);
+
+        let rand_val = match wb.sheets[0].get_result_data(&CellRef::new(1, 0)) {
+            ResultData::Float(v) => v,
+            other => panic!("expected float from RAND(), got {other:?}"),
+        };
+        let doubled = match wb.sheets[1].get_result_data(&CellRef::new(2, 0)) {
+            ResultData::Float(v) => v,
+            other => panic!("expected float from Sheet1!A2*2, got {other:?}"),
+        };
+        assert!((doubled - rand_val * 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn incremental_eval_invalidates_on_defined_names_and_structural_edits() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_defined_name(DefinedName {
+            name: "TaxRate".to_string(),
+            formula: "=0.1".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+            comment: None,
+        });
+        wb.set_cell(0, 0, 0, "100".to_string());
+        wb.set_cell(0, 1, 0, "=A1*TaxRate".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 10.0);
+
+        wb.add_defined_name(DefinedName {
+            name: "TaxRate".to_string(),
+            formula: "=0.25".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+            comment: None,
+        });
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 25.0);
+
+        wb.insert_row(0, 0).unwrap();
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_works_after_xlsx_reload_and_handles_cross_sheet_cycle() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "7".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!A1*3".to_string());
+        wb.evaluate().unwrap();
+
+        let bytes = wb.save_bytes().unwrap();
+        let mut reloaded = WorkbookManager::load_bytes(&bytes).unwrap();
+        assert!(!reloaded.calc_state.graph_initialized);
+        reloaded.evaluate().unwrap();
+        assert!(reloaded.calc_state.graph_initialized);
+        assert_cell_f64(&reloaded, 1, 0, 0, 21.0);
+
+        reloaded.set_cell(0, 0, 0, "11".to_string());
+        reloaded.evaluate().unwrap();
+        assert_cell_f64(&reloaded, 1, 0, 0, 33.0);
+
+        reloaded.set_cell(0, 0, 0, "=Sheet2!A1+1".to_string());
+        reloaded.set_cell(1, 0, 0, "=Sheet1!A1+1".to_string());
+        reloaded.evaluate().unwrap();
+    }
+
+    #[test]
+    fn incremental_eval_asymmetric_diamond_evaluates_each_cell_once() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "1".to_string());
+        wb.set_cell(0, 0, 1, "=A1+1".to_string());
+        wb.set_cell(0, 0, 2, "=B1+1".to_string());
+        wb.set_cell(0, 0, 3, "=A1+C1".to_string());
+        wb.set_cell(0, 0, 4, "=D1+B1".to_string());
+        wb.evaluate().unwrap();
+
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 5);
+        assert_cell_f64(&wb, 0, 0, 3, 22.0);
+        assert_cell_f64(&wb, 0, 0, 4, 33.0);
+        assert_matches_full_eval(&mut wb);
+
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 0);
+    }
+
+    #[test]
+    fn incremental_eval_short_circuits_unchanged_local_and_remote_dependents() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=IF(A1>0, \"OK\", \"BAD\")".to_string());
+        wb.set_cell(0, 0, 2, "=LEN(B1)".to_string());
+        wb.set_cell(0, 0, 3, "=C1*10".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!B1 & \"!\"".to_string());
+        wb.evaluate().unwrap();
+
+        wb.set_cell(0, 0, 0, "20".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 2);
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "OK!");
+
+        wb.set_cell(0, 0, 0, "-5".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.calc_state.last_eval_count, 5);
+        assert_cell_f64(&wb, 0, 0, 3, 30.0);
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "BAD!");
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_propagates_formulatext_when_source_changes_with_same_value() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "=1+1".to_string());
+        wb.set_cell(1, 0, 0, "=FORMULATEXT(Sheet1!A1)".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "=1+1");
+
+        wb.set_cell(0, 0, 0, "=2+0".to_string());
+        wb.evaluate().unwrap();
+        assert_eq!(wb.sheets[1].get_display_string(&CellRef::new(0, 0)), "=2+0");
+    }
+
+    #[test]
+    fn incremental_eval_report_tracks_changed_cells_and_invalidation() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=A1*2".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!B1+5".to_string());
+
+        let r1 = wb.evaluate_incremental().unwrap();
+        assert!(r1.full_recalc);
+        assert!(r1.has_changes());
+        assert!(r1.changed_cell_count() >= 3);
+
+        let r_noop = wb.evaluate_incremental().unwrap();
+        assert!(!r_noop.full_recalc);
+        assert_eq!(r_noop.evaluated_cells, 0);
+        assert!(!r_noop.has_changes());
+        assert_eq!(r_noop.changed_cell_count(), 0);
+
+        wb.set_cell(0, 0, 0, "15".to_string());
+        let r2 = wb.evaluate_incremental().unwrap();
+        assert!(!r2.full_recalc);
+        assert_eq!(r2.evaluated_cells, 3);
+        assert_eq!(r2.changed_cell_count(), 3);
+        assert_eq!(
+            r2.changed_cells,
+            vec![
+                SheetChangedCells {
+                    sheet: "Sheet1".to_string(),
+                    cells: vec![(0, 0), (0, 1)],
+                },
+                SheetChangedCells {
+                    sheet: "Sheet2".to_string(),
+                    cells: vec![(0, 0)],
+                },
+            ]
+        );
+
+        wb.invalidate_calc_cache();
+        let r3 = wb.evaluate_incremental().unwrap();
+        assert!(r3.full_recalc);
+        assert!(!r3.has_changes());
+    }
+
+    #[test]
+    fn incremental_eval_matches_full_across_sheet_rename_delete_locale_and_xlsb() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Data").unwrap();
+        wb.set_cell(1, 0, 0, "12".to_string());
+        wb.set_cell(0, 0, 0, "=Data!A1*4".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 48.0);
+
+        wb.rename_sheet("Data", "Inputs").unwrap();
+        wb.set_cell(1, 0, 0, "15".to_string());
+        wb.evaluate().unwrap();
+        assert_matches_full_eval(&mut wb);
+
+        wb.set_locale(Locale::de_de());
+        wb.set_cell(0, 1, 0, "22.06.2026".to_string());
+        let r_loc = wb.evaluate_incremental().unwrap();
+        assert!(r_loc.full_recalc);
+        assert_matches_full_eval(&mut wb);
+
+        let mut xlsb_wb = WorkbookManager::new_empty().unwrap();
+        xlsb_wb.set_cell(0, 0, 0, "5".to_string());
+        xlsb_wb.set_cell(0, 0, 1, "=A1+10".to_string());
+        xlsb_wb.evaluate().unwrap();
+        let xlsb_bytes = xlsb_wb.save_bytes_as(WorkbookFormat::Xlsb).unwrap();
+
+        let mut loaded = WorkbookManager::load_bytes(&xlsb_bytes).unwrap();
+        let r_cold = loaded.evaluate_incremental().unwrap();
+        assert!(r_cold.full_recalc);
+        assert_cell_f64(&loaded, 0, 0, 1, 15.0);
+
+        loaded.set_cell(0, 0, 0, "9".to_string());
+        let r_inc = loaded.evaluate_incremental().unwrap();
+        assert!(!r_inc.full_recalc);
+        assert_eq!(r_inc.evaluated_cells, 2);
+        assert_cell_f64(&loaded, 0, 0, 1, 19.0);
+        assert_matches_full_eval(&mut loaded);
+    }
+
+    #[test]
+    fn incremental_eval_recomputes_vba_udfs_when_macros_enabled() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_vba_module(
+            "ModUdf".to_string(),
+            VbaModuleKind::Standard,
+            "Public Function Triple(x)\nTriple = x * 3\nEnd Function\n".to_string(),
+            None,
+        )
+        .unwrap();
+        wb.set_cell(0, 0, 0, "7".to_string());
+        wb.set_cell(0, 1, 0, "=Triple(A1)".to_string());
+
+        let r1 = wb.evaluate_incremental_with_macros().unwrap();
+        assert!(r1.full_recalc);
+        assert_cell_f64(&wb, 0, 1, 0, 21.0);
+        assert!(wb.sheets[0].volatile_cells.contains(&CellRef::new(1, 0)));
+
+        wb.set_cell(0, 0, 0, "9".to_string());
+        let r2 = wb.evaluate_incremental_with_macros().unwrap();
+        assert!(!r2.full_recalc);
+        assert_cell_f64(&wb, 0, 1, 0, 27.0);
+    }
+
+    #[test]
+    fn incremental_eval_drains_initial_dirty_set_for_convergent_cycles() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 1, 0, "=SUM(A:A)".to_string());
+        let r1 = wb.evaluate_incremental().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 10.0);
+        let sheet_cells = wb.sheets[0].row_count() * wb.sheets[0].col_count();
+        assert!(r1.evaluated_cells <= sheet_cells + 5);
+
+        wb.set_cell(0, 0, 0, "25".to_string());
+        let r_inc = wb.evaluate_incremental().unwrap();
+        assert!(!r_inc.full_recalc);
+        assert_cell_f64(&wb, 0, 1, 0, 25.0);
+        assert!(r_inc.evaluated_cells <= 3);
+
+        let mut wb2 = WorkbookManager::new_empty().unwrap();
+        wb2.set_cell(0, 0, 0, "=B1".to_string());
+        wb2.set_cell(0, 0, 1, "=A1".to_string());
+        let r2 = wb2.evaluate_incremental().unwrap();
+        assert_cell_f64(&wb2, 0, 0, 0, 0.0);
+        assert_cell_f64(&wb2, 0, 0, 1, 0.0);
+        let sheet_cells2 = wb2.sheets[0].row_count() * wb2.sheets[0].col_count();
+        assert!(r2.evaluated_cells <= sheet_cells2 + 5);
+    }
+
+    #[test]
+    fn incremental_eval_handles_fanout_exceeding_10k_dependents() {
+        let count = 10_200usize;
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.sheets[0].ensure_capacity(count - 1, 1);
+        wb.sheets[0].columns[0].src[0] = "5".to_string();
+        for r in 0..count {
+            wb.sheets[0].columns[1].src[r] = "=A1+1".to_string();
+        }
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, count - 1, 1, 6.0);
+
+        wb.set_cell(0, 0, 0, "42".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_eq!(r.evaluated_cells, count + 1);
+        assert_cell_f64(&wb, 0, 0, 1, 43.0);
+        assert_cell_f64(&wb, 0, count - 1, 1, 43.0);
+    }
+
+    #[test]
+    fn incremental_eval_tracks_getpivotdata_source_cells_and_pivot_field_mutations() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Report").unwrap();
+        wb.set_cell(0, 0, 0, "Region".to_string());
+        wb.set_cell(0, 0, 1, "Amount".to_string());
+        wb.set_cell(0, 1, 0, "East".to_string());
+        wb.set_cell(0, 1, 1, "10".to_string());
+        wb.set_cell(0, 2, 0, "East".to_string());
+        wb.set_cell(0, 2, 1, "20".to_string());
+        wb.evaluate().unwrap();
+
+        wb.add_pivot_table_from_range(
+            "P1",
+            Some("Sheet1"),
+            0,
+            0,
+            2,
+            1,
+            Some("Report"),
+            0,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        wb.add_pivot_field("P1", PivotArea::Row, "Region", None)
+            .unwrap();
+        wb.add_pivot_field(
+            "P1",
+            PivotArea::Value,
+            "Amount",
+            Some(PivotAggregation::Sum),
+        )
+        .unwrap();
+
+        wb.set_cell(
+            1,
+            10,
+            0,
+            "=GETPIVOTDATA(\"Amount\", A1, \"Region\", \"East\")".to_string(),
+        );
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 1, 10, 0, 30.0);
+
+        wb.set_cell(0, 1, 1, "50".to_string());
+        let r_src = wb.evaluate_incremental().unwrap();
+        assert!(!r_src.full_recalc);
+        assert_cell_f64(&wb, 1, 10, 0, 70.0);
+        assert_matches_full_eval(&mut wb);
+
+        wb.pivot_tables[0].value_fields[0].aggregation = PivotAggregation::Average;
+        let r_mut = wb.evaluate_incremental().unwrap();
+        assert!(r_mut.full_recalc);
+        assert_cell_f64(&wb, 1, 10, 0, 35.0);
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_avoids_volatile_double_eval_and_tracks_indirect_chains() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_vba_module(
+            "ModUdf".to_string(),
+            VbaModuleKind::Standard,
+            "Public Function Triple(x)\nTriple = x * 3\nEnd Function\n".to_string(),
+            None,
+        )
+        .unwrap();
+        wb.set_cell(0, 0, 0, "7".to_string());
+        wb.set_cell(0, 1, 0, "=Triple(A1)".to_string());
+
+        let r1 = wb.evaluate_incremental_with_macros().unwrap();
+        let sheet_cells = wb.sheets[0].row_count() * wb.sheets[0].col_count();
+        assert_eq!(r1.evaluated_cells, sheet_cells);
+
+        wb.set_cell(0, 0, 0, "9".to_string());
+        let r2 = wb.evaluate_incremental_with_macros().unwrap();
+        assert!(!r2.full_recalc);
+        assert_eq!(r2.evaluated_cells, 2);
+        assert_cell_f64(&wb, 0, 1, 0, 27.0);
+
+        let mut wb_chain = WorkbookManager::new_empty().unwrap();
+        wb_chain.add_sheet("S2").unwrap();
+        wb_chain.add_sheet("S3").unwrap();
+        wb_chain.set_cell(0, 0, 0, "=SUM(INDIRECT(\"S2!A1:A2\"))".to_string());
+        wb_chain.set_cell(1, 0, 0, "=SUM(INDIRECT(\"S3!A1:A2\"))".to_string());
+        wb_chain.set_cell(2, 0, 0, "10".to_string());
+        wb_chain.set_cell(2, 1, 0, "5".to_string());
+
+        wb_chain.evaluate().unwrap();
+        assert_cell_f64(&wb_chain, 0, 0, 0, 15.0);
+
+        wb_chain.set_cell(2, 0, 0, "20".to_string());
+        let r_chain = wb_chain.evaluate_incremental().unwrap();
+        assert!(!r_chain.full_recalc);
+        assert_eq!(r_chain.evaluated_cells, 3);
+        assert_cell_f64(&wb_chain, 0, 0, 0, 25.0);
+        assert_matches_full_eval(&mut wb_chain);
+    }
+
+    #[test]
+    fn incremental_eval_clears_stale_deps_on_delete_and_extend() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.set_cell(1, 0, 0, "5".to_string());
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 1, 0, "=A1*2".to_string());
+        let last_row = wb.sheets[0].row_count() - 1;
+        wb.set_cell(0, last_row, 0, "=A2+Other!A1".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, last_row, 0, 25.0);
+
+        wb.delete_row(0, last_row).unwrap();
+        let rows_after = wb.sheets[0].row_count();
+        assert!(
+            wb.sheets[0]
+                .dependencies_rev
+                .keys()
+                .all(|c| c.row < rows_after)
+        );
+        assert!(
+            wb.sheets[0]
+                .dependencies
+                .values()
+                .flatten()
+                .all(|c| c.row < rows_after)
+        );
+        assert!(
+            !wb.calc_state
+                .remote_cell_deps
+                .values()
+                .flatten()
+                .any(|&(_, c)| c.row >= rows_after)
+        );
+
+        wb.sheets[0].extend(crate::core::Direction::Up);
+        let r_ext = wb.evaluate_incremental().unwrap();
+        assert!(r_ext.full_recalc);
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_does_not_leak_phantom_remote_deps_within_same_commit() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.set_cell(1, 0, 0, "5".to_string());
+        wb.set_cell(0, 0, 0, "=IF(B1=0, Other!A1, 99)".to_string());
+        wb.set_cell(0, 0, 1, "1".to_string());
+
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 99.0);
+        assert!(wb.calc_state.remote_cell_deps.is_empty());
+
+        wb.set_cell(1, 0, 0, "50".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_eq!(r.evaluated_cells, 1);
+        assert_cell_f64(&wb, 0, 0, 0, 99.0);
+    }
+
+    #[test]
+    fn incremental_eval_report_excludes_cells_that_oscillate_back_to_original_value() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Sheet2").unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=A1-Sheet2!A1".to_string());
+        wb.set_cell(1, 0, 0, "=Sheet1!A1".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 1, 0.0);
+
+        wb.set_cell(0, 0, 0, "20".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_cell_f64(&wb, 0, 0, 1, 0.0);
+        assert_eq!(
+            r.changed_cells,
+            vec![
+                SheetChangedCells {
+                    sheet: "Sheet1".to_string(),
+                    cells: vec![(0, 0)],
+                },
+                SheetChangedCells {
+                    sheet: "Sheet2".to_string(),
+                    cells: vec![(0, 0)],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn incremental_eval_avoids_full_recalc_on_column_append_and_updates_whole_row_refs() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.set_cell(0, 0, 0, "10".to_string());
+        wb.set_cell(0, 0, 1, "=A1*2".to_string());
+        wb.evaluate().unwrap();
+
+        let new_col = wb.sheets[0].col_count() + 2;
+        wb.set_cell(0, 0, new_col, "5".to_string());
+        let r_append = wb.evaluate_incremental().unwrap();
+        assert!(!r_append.full_recalc);
+        assert_eq!(r_append.evaluated_cells, 1);
+
+        wb.add_sheet("Summary").unwrap();
+        wb.set_cell(0, 1, 0, "=SUM(1:1)".to_string());
+        wb.set_cell(1, 0, 0, "=SUM(Sheet1!1:1)".to_string());
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 1, 0, 35.0);
+        assert_cell_f64(&wb, 1, 0, 0, 35.0);
+
+        let wider_col = wb.sheets[0].col_count() + 3;
+        wb.set_cell(0, 0, wider_col, "100".to_string());
+        let r_row = wb.evaluate_incremental().unwrap();
+        assert!(!r_row.full_recalc);
+        assert!(r_row.evaluated_cells <= 4);
+        assert_cell_f64(&wb, 0, 1, 0, 135.0);
+        assert_cell_f64(&wb, 1, 0, 0, 135.0);
+        assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_incremental_vs_full_eval_10k_cells() {
+        let rows = 5000usize;
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Summary").unwrap();
+        for r in 0..rows {
+            wb.set_cell(0, r, 0, ((r + 1) as i64).to_string());
+            wb.set_cell(0, r, 1, format!("=A{}*2", r + 1));
+        }
+        wb.set_cell(1, 0, 0, "=SUM(Sheet1!B1:B5000)".to_string());
+
+        let t_cold = web_time::Instant::now();
+        let r_cold = wb.evaluate_incremental().unwrap();
+        let cold_dur = t_cold.elapsed();
+        assert!(r_cold.full_recalc);
+
+        let t_full = web_time::Instant::now();
+        wb.evaluate_full().unwrap();
+        let full_dur = t_full.elapsed();
+
+        let iters = 20u32;
+        let t_inc = web_time::Instant::now();
+        for k in 0..iters {
+            wb.set_cell(0, 0, 0, ((k + 10) as i64).to_string());
+            let r = wb.evaluate_incremental().unwrap();
+            assert!(!r.full_recalc);
+            assert_eq!(r.evaluated_cells, 3);
+        }
+        let inc_avg = t_inc.elapsed() / iters;
+
+        println!(
+            "10k-cell workbook: cold={cold_dur:?}, full={full_dur:?}, incremental_avg={inc_avg:?}, speedup={:.1}x",
+            full_dur.as_secs_f64() / inc_avg.as_secs_f64().max(1e-9)
+        );
     }
 }

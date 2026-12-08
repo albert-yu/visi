@@ -817,7 +817,101 @@ pub(crate) fn encode_xlsx_spill_references(code: &str) -> String {
     out
 }
 
+pub(crate) trait SheetCompileInfo {
+    fn sheet_id(&self) -> u64;
+    fn sheet_name(&self) -> &str;
+    fn has_table_named(&self, name: &str) -> bool;
+    fn column_id_by_name(&self, name: &str) -> Option<u64>;
+    fn column_name_by_id(&self, id: u64) -> Option<&str>;
+}
+
+impl SheetCompileInfo for Sheet {
+    fn sheet_id(&self) -> u64 {
+        self.id
+    }
+
+    fn sheet_name(&self) -> &str {
+        &self.name
+    }
+
+    fn has_table_named(&self, name: &str) -> bool {
+        self.tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    fn column_id_by_name(&self, name: &str) -> Option<u64> {
+        self.columns.iter().find(|c| c.name == name).map(|c| c.id)
+    }
+
+    fn column_name_by_id(&self, id: u64) -> Option<&str> {
+        self.columns
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name.as_str())
+    }
+}
+
+pub(crate) struct SheetCompileMeta {
+    id: u64,
+    name: String,
+    table_names: Vec<String>,
+    columns: Vec<(u64, String)>,
+}
+
+impl SheetCompileMeta {
+    pub(crate) fn from_sheet(sheet: &Sheet) -> Self {
+        Self {
+            id: sheet.id,
+            name: sheet.name.clone(),
+            table_names: sheet.tables.iter().map(|t| t.name.clone()).collect(),
+            columns: sheet
+                .columns
+                .iter()
+                .map(|c| (c.id, c.name.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl SheetCompileInfo for SheetCompileMeta {
+    fn sheet_id(&self) -> u64 {
+        self.id
+    }
+
+    fn sheet_name(&self) -> &str {
+        &self.name
+    }
+
+    fn has_table_named(&self, name: &str) -> bool {
+        self.table_names
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+    }
+
+    fn column_id_by_name(&self, name: &str) -> Option<u64> {
+        self.columns
+            .iter()
+            .find(|(_, n)| n == name)
+            .map(|(id, _)| *id)
+    }
+
+    fn column_name_by_id(&self, id: u64) -> Option<&str> {
+        self.columns
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, n)| n.as_str())
+    }
+}
+
 pub fn compile_formula(code: &str, sheets: &[Sheet]) -> CompiledFormula {
+    compile_formula_with_info(code, sheets)
+}
+
+pub(crate) fn compile_formula_with_info<S: SheetCompileInfo>(
+    code: &str,
+    sheets: &[S],
+) -> CompiledFormula {
     let chars: Vec<char> = code.chars().collect();
     let mut parts = Vec::new();
     let mut last_idx = 0;
@@ -856,15 +950,15 @@ pub fn compile_formula(code: &str, sheets: &[Sheet]) -> CompiledFormula {
                         parts.push(FormulaPart::Text(text));
                     } else {
                         let sheet_id = if let Some(ref name) = sheet {
-                            if let Some(t) = sheets.iter().find(|t| t.name == *name) {
-                                t.id
+                            if let Some(t) = sheets.iter().find(|t| t.sheet_name() == name) {
+                                t.sheet_id()
                             } else if !sheets.is_empty() {
-                                sheets[0].id
+                                sheets[0].sheet_id()
                             } else {
                                 0
                             }
                         } else if !sheets.is_empty() {
-                            sheets[0].id
+                            sheets[0].sheet_id()
                         } else {
                             0
                         };
@@ -902,15 +996,15 @@ pub fn compile_formula(code: &str, sheets: &[Sheet]) -> CompiledFormula {
                         parts.push(FormulaPart::Text(text));
                     } else {
                         let sheet_id = if let Some(ref name) = sheet {
-                            if let Some(t) = sheets.iter().find(|t| t.name == *name) {
-                                t.id
+                            if let Some(t) = sheets.iter().find(|t| t.sheet_name() == name) {
+                                t.sheet_id()
                             } else if !sheets.is_empty() {
-                                sheets[0].id
+                                sheets[0].sheet_id()
                             } else {
                                 0
                             }
                         } else if !sheets.is_empty() {
-                            sheets[0].id
+                            sheets[0].sheet_id()
                         } else {
                             0
                         };
@@ -950,38 +1044,37 @@ pub fn compile_formula(code: &str, sheets: &[Sheet]) -> CompiledFormula {
                     is_this_row,
                     section,
                 } => {
-                    let default_sheet_name = sheets.first().map(|s| s.name.clone());
+                    let default_sheet_name = sheets.first().map(|s| s.sheet_name().to_string());
                     let ref_name = sheet.clone().or(default_sheet_name);
-                    let matches_real_table = ref_name.is_some_and(|name| {
-                        sheets
-                            .iter()
-                            .any(|s| s.tables.iter().any(|t| t.name.eq_ignore_ascii_case(&name)))
-                    });
+                    let matches_real_table = ref_name
+                        .is_some_and(|name| sheets.iter().any(|s| s.has_table_named(&name)));
 
                     if matches_real_table {
                         let text: String = chars[i..next_i].iter().collect();
                         parts.push(FormulaPart::Text(text));
                     } else {
                         let sheet_id = if let Some(ref name) = sheet {
-                            if let Some(named_sheet) = sheets.iter().find(|s| s.name == *name) {
-                                named_sheet.id
+                            if let Some(named_sheet) =
+                                sheets.iter().find(|s| s.sheet_name() == name)
+                            {
+                                named_sheet.sheet_id()
                             } else if !sheets.is_empty() {
-                                sheets[0].id
+                                sheets[0].sheet_id()
                             } else {
                                 0
                             }
                         } else if !sheets.is_empty() {
-                            sheets[0].id
+                            sheets[0].sheet_id()
                         } else {
                             0
                         };
 
                         let col_id = if let Some(ref col_name) = column {
-                            if let Some(sheet_obj) = sheets.iter().find(|s| s.id == sheet_id) {
-                                if let Some(col) =
-                                    sheet_obj.columns.iter().find(|c| c.name == *col_name)
-                                {
-                                    Some(col.id)
+                            if let Some(sheet_obj) =
+                                sheets.iter().find(|s| s.sheet_id() == sheet_id)
+                            {
+                                if let Some(col_id) = sheet_obj.column_id_by_name(col_name) {
+                                    Some(col_id)
                                 } else {
                                     Some(generate_unique_id())
                                 }
@@ -1021,12 +1114,20 @@ pub fn compile_formula(code: &str, sheets: &[Sheet]) -> CompiledFormula {
 }
 
 pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String {
-    let get_sheet_name = |sheet_id: u64, sheets: &[Sheet]| -> String {
-        if let Some(sheet) = sheets.iter().find(|s| s.id == sheet_id) {
-            if sheet.name.contains(' ') {
-                format!("'{}'", sheet.name)
+    serialize_formula_with_info(formula, sheets)
+}
+
+pub(crate) fn serialize_formula_with_info<S: SheetCompileInfo>(
+    formula: &CompiledFormula,
+    sheets: &[S],
+) -> String {
+    let get_sheet_name = |sheet_id: u64, sheets: &[S]| -> String {
+        if let Some(sheet) = sheets.iter().find(|s| s.sheet_id() == sheet_id) {
+            let name = sheet.sheet_name();
+            if name.contains(' ') {
+                format!("'{}'", name)
             } else {
-                sheet.name.clone()
+                name.to_string()
             }
         } else {
             "table_deleted".to_string()
@@ -1057,7 +1158,7 @@ pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String 
                 let has_prefix = if sheets.is_empty() {
                     false
                 } else {
-                    *sheet_id != sheets[0].id
+                    *sheet_id != sheets[0].sheet_id()
                 };
 
                 if has_prefix {
@@ -1094,7 +1195,7 @@ pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String 
                 let has_prefix = if sheets.is_empty() {
                     false
                 } else {
-                    *sheet_id != sheets[0].id
+                    *sheet_id != sheets[0].sheet_id()
                 };
 
                 if *end_row == usize::MAX {
@@ -1199,15 +1300,16 @@ pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String 
             }
             FormulaPart::ColumnReference { sheet_id, col_id } => {
                 let sheet_name = get_sheet_name(*sheet_id, sheets);
-                let col_name = if let Some(sheet) = sheets.iter().find(|s| s.id == *sheet_id) {
-                    if let Some(col) = sheet.columns.iter().find(|c| c.id == *col_id) {
-                        col.name.clone()
+                let col_name =
+                    if let Some(sheet) = sheets.iter().find(|s| s.sheet_id() == *sheet_id) {
+                        if let Some(name) = sheet.column_name_by_id(*col_id) {
+                            name.to_string()
+                        } else {
+                            "col_deleted".to_string()
+                        }
                     } else {
                         "col_deleted".to_string()
-                    }
-                } else {
-                    "col_deleted".to_string()
-                };
+                    };
                 result.push_str(&format!("{}[{}]", sheet_name, col_name));
             }
             FormulaPart::StructuredReference {
@@ -1218,9 +1320,9 @@ pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String 
             } => {
                 let sheet_name = get_sheet_name(*sheet_id, sheets);
                 let col_name = if let Some(col_id_val) = col_id {
-                    if let Some(sheet) = sheets.iter().find(|s| s.id == *sheet_id) {
-                        if let Some(col) = sheet.columns.iter().find(|c| c.id == *col_id_val) {
-                            col.name.clone()
+                    if let Some(sheet) = sheets.iter().find(|s| s.sheet_id() == *sheet_id) {
+                        if let Some(name) = sheet.column_name_by_id(*col_id_val) {
+                            name.to_string()
                         } else {
                             "col_deleted".to_string()
                         }
@@ -1234,7 +1336,7 @@ pub fn serialize_formula(formula: &CompiledFormula, sheets: &[Sheet]) -> String 
                 let has_prefix = if sheets.is_empty() {
                     false
                 } else {
-                    *sheet_id != sheets[0].id
+                    *sheet_id != sheets[0].sheet_id()
                 };
 
                 let prefix = if has_prefix {

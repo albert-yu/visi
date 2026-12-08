@@ -84,5 +84,6 @@ pub use vba::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use workbook::IncrementalFile;
 pub use workbook::{
-    DefinedName, IncrementalWriteReport, SheetSummary, WorkbookManager, WorkbookSummary,
+    DefinedName, EvalReport, IncrementalWriteReport, SheetChangedCells, SheetSummary,
+    WorkbookManager, WorkbookSummary,
 };

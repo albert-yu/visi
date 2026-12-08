@@ -12,6 +12,169 @@ use super::cell::{
 };
 use super::column::DataColumn;
 use super::result_data::ResultData;
+
+pub(crate) enum RemoteDepOp {
+    Add(Dependency, CellRef),
+    Remove(Dependency, CellRef),
+}
+
+#[derive(Default)]
+pub(crate) struct CommitDetails {
+    pub(crate) updated_cells: HashSet<CellRef>,
+    pub(crate) changed_initial: HashMap<CellRef, (ResultData, CellType)>,
+    pub(crate) propagated_cells: HashSet<CellRef>,
+    pub(crate) remote_dep_ops: Vec<RemoteDepOp>,
+    pub(crate) col_count_dep_updates: Vec<(CellRef, bool)>,
+    pub(crate) eval_count: usize,
+}
+
+struct CommitState<'a> {
+    context: Option<&'a Context<'a>>,
+    vba_udfs: Option<HashSet<String>>,
+    compile_meta: Option<Vec<crate::core::parser::SheetCompileMeta>>,
+    details: CommitDetails,
+}
+
+fn is_volatile_function_name(name: &str, vba_udfs: Option<&HashSet<String>>) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("_XLFN.").unwrap_or(&upper);
+    if matches!(
+        stripped,
+        "NOW"
+            | "TODAY"
+            | "RAND"
+            | "RANDBETWEEN"
+            | "RANDARRAY"
+            | "INDIRECT"
+            | "OFFSET"
+            | "CELL"
+            | "INFO"
+    ) {
+        return true;
+    }
+    if let Some(udfs) = vba_udfs
+        && udfs.contains(stripped)
+    {
+        return true;
+    }
+    false
+}
+
+fn ast_is_volatile(
+    expr: &crate::core::parser::Expr,
+    context: Option<&Context>,
+    vba_udfs: Option<&HashSet<String>>,
+    visited_names: &mut HashSet<String>,
+) -> bool {
+    use crate::core::parser::Expr;
+    match expr {
+        Expr::FunctionCall { name, args } => {
+            if is_volatile_function_name(name, vba_udfs) {
+                return true;
+            }
+            args.iter()
+                .any(|a| ast_is_volatile(a, context, vba_udfs, visited_names))
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            ast_is_volatile(left, context, vba_udfs, visited_names)
+                || ast_is_volatile(right, context, vba_udfs, visited_names)
+        }
+        Expr::UnaryOp { expr, .. } => ast_is_volatile(expr, context, vba_udfs, visited_names),
+        Expr::List(items) => items
+            .iter()
+            .any(|item| ast_is_volatile(item, context, vba_udfs, visited_names)),
+        Expr::Slice { expr, start, end } => {
+            ast_is_volatile(expr, context, vba_udfs, visited_names)
+                || start
+                    .as_deref()
+                    .is_some_and(|e| ast_is_volatile(e, context, vba_udfs, visited_names))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| ast_is_volatile(e, context, vba_udfs, visited_names))
+        }
+        Expr::Identifier(name) => {
+            if let Some(ctx) = context {
+                let key = name.to_ascii_uppercase();
+                if visited_names.insert(key) {
+                    for dn in ctx.defined_names {
+                        if dn.name.eq_ignore_ascii_case(name) {
+                            let body = dn.formula.strip_prefix('=').unwrap_or(&dn.formula);
+                            if let Ok(dn_ast) = crate::core::parser::parse_excel_formula(body)
+                                && ast_is_volatile(&dn_ast, context, vba_udfs, visited_names)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Error(_)
+        | Expr::CellRef { .. }
+        | Expr::RangeRef { .. }
+        | Expr::StructuredRef { .. } => false,
+    }
+}
+
+fn ast_depends_on_col_count(
+    expr: &crate::core::parser::Expr,
+    context: Option<&Context>,
+    visited_names: &mut HashSet<String>,
+) -> bool {
+    use crate::core::parser::Expr;
+    match expr {
+        Expr::RangeRef { end_col, .. } => *end_col == usize::MAX,
+        Expr::StructuredRef { column, .. } => column.is_none(),
+        Expr::FunctionCall { args, .. } => args
+            .iter()
+            .any(|a| ast_depends_on_col_count(a, context, visited_names)),
+        Expr::BinaryOp { left, right, .. } => {
+            ast_depends_on_col_count(left, context, visited_names)
+                || ast_depends_on_col_count(right, context, visited_names)
+        }
+        Expr::UnaryOp { expr, .. } => ast_depends_on_col_count(expr, context, visited_names),
+        Expr::List(items) => items
+            .iter()
+            .any(|item| ast_depends_on_col_count(item, context, visited_names)),
+        Expr::Slice { expr, start, end } => {
+            ast_depends_on_col_count(expr, context, visited_names)
+                || start
+                    .as_deref()
+                    .is_some_and(|e| ast_depends_on_col_count(e, context, visited_names))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| ast_depends_on_col_count(e, context, visited_names))
+        }
+        Expr::Identifier(name) => {
+            if let Some(ctx) = context {
+                let key = name.to_ascii_uppercase();
+                if visited_names.insert(key) {
+                    for dn in ctx.defined_names {
+                        if dn.name.eq_ignore_ascii_case(name) {
+                            let body = dn.formula.strip_prefix('=').unwrap_or(&dn.formula);
+                            if let Ok(dn_ast) = crate::core::parser::parse_excel_formula(body)
+                                && ast_depends_on_col_count(&dn_ast, context, visited_names)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Error(_)
+        | Expr::CellRef { .. } => false,
+    }
+}
+
 /// Context for evaluating expressions, containing references to other sheets
 #[derive(Default)]
 pub struct Context<'a> {
@@ -448,6 +611,10 @@ pub struct Sheet {
     /// dropped when its formula changes
     #[serde(skip, default)]
     pub dependencies_rev: HashMap<CellRef, HashSet<Dependency>>,
+    #[serde(skip, default)]
+    pub(crate) volatile_cells: HashSet<CellRef>,
+    #[serde(skip, default)]
+    pub(crate) structural_epoch: u64,
     /// Edits made since the last commit, for callers that want to observe or
     /// replay them.
     #[serde(skip)]
@@ -540,6 +707,8 @@ impl Sheet {
             tables: Vec::new(),
             dependencies: HashMap::new(),
             dependencies_rev: HashMap::new(),
+            volatile_cells: HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions,
             locale: crate::core::locale::Locale::default(),
         }
@@ -573,150 +742,150 @@ impl Sheet {
 
     /// Queues every cell for recomputation on the next [`Sheet::commit`].
     pub fn mark_all_dirty(&mut self) {
+        self.volatile_cells.clear();
         for col in &mut self.columns {
             col.dirty_indices.clear();
             col.dirty_indices.extend(0..col.src.len());
         }
     }
 
+    pub(crate) fn has_dirty_cells(&self) -> bool {
+        self.columns.iter().any(|c| !c.dirty_indices.is_empty())
+    }
+
+    pub(crate) fn clear_dependencies(&mut self) {
+        self.dependencies.clear();
+        self.dependencies_rev.clear();
+        self.volatile_cells.clear();
+    }
+
+    pub(crate) fn prune_out_of_bounds_dependencies(&mut self) {
+        let rows = self.row_count();
+        let cols = self.col_count();
+        let in_bounds = |cell: &CellRef| cell.row < rows && cell.col < cols;
+        self.dependencies_rev.retain(|cell, _| in_bounds(cell));
+        self.dependencies.retain(|_, dependents| {
+            dependents.retain(in_bounds);
+            !dependents.is_empty()
+        });
+        self.volatile_cells.retain(in_bounds);
+    }
+
+    pub(crate) fn mark_cell_dirty(&mut self, cell: CellRef) {
+        if let Some(col) = self.columns.get_mut(cell.col)
+            && cell.row < col.src.len()
+        {
+            col.mark_dirty(cell.row);
+        }
+    }
+
+    pub(crate) fn mark_volatile_dirty_where(
+        &mut self,
+        mut pred: impl FnMut(CellRef) -> bool,
+    ) -> bool {
+        let cells: Vec<CellRef> = self
+            .volatile_cells
+            .iter()
+            .copied()
+            .filter(|&c| pred(c))
+            .collect();
+        let any = !cells.is_empty();
+        for cell in cells {
+            self.mark_cell_dirty(cell);
+        }
+        any
+    }
+
     /// Commit all changed src items with a context for sheet lookups
     pub fn commit(&mut self, context: Option<&Context>) -> Result<HashSet<CellRef>, EngineError> {
-        let mut queue: VecDeque<CellRef> = VecDeque::new();
-        let mut queue_set: HashSet<CellRef> = HashSet::new();
-        let mut updated_cells: HashSet<CellRef> = HashSet::new();
+        self.commit_with_details(context)
+            .map(|details| details.updated_cells)
+    }
 
-        for (col_idx, col_data) in self.columns.iter_mut().enumerate() {
-            for row_idx in &col_data.dirty_indices {
-                let cell = CellRef::new(*row_idx, col_idx);
-                queue.push_back(cell);
-                queue_set.insert(cell);
-                updated_cells.insert(cell);
+    pub(crate) fn get_compile_meta(
+        &self,
+        context: Option<&Context>,
+    ) -> Vec<crate::core::parser::SheetCompileMeta> {
+        let mut list = vec![crate::core::parser::SheetCompileMeta::from_sheet(self)];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(self.id);
+        if let Some(ctx) = context {
+            for sheet in ctx.sheets.values() {
+                if seen.insert(sheet.id) {
+                    list.push(crate::core::parser::SheetCompileMeta::from_sheet(sheet));
+                }
             }
-            col_data.dirty_indices.clear();
         }
+        list
+    }
 
-        let initial_queue_len = queue.len();
-        if initial_queue_len == 0 {
-            return Ok(updated_cells);
+    fn for_each_local_dependent(&self, cell_ref: CellRef, mut f: impl FnMut(CellRef)) {
+        if let Some(dependents) = self.dependencies.get(&Dependency::Local(cell_ref)) {
+            for &dep in dependents {
+                f(dep);
+            }
         }
-
-        let start_commit = Instant::now();
-        log::info!(
-            "Sheet '{}' commit starting for {} dirty cells",
-            self.name,
-            initial_queue_len
-        );
-        let max_ops = 10000.max(initial_queue_len * 3);
-        let mut ops = 0;
-
-        let mut sheets_for_compilation = self.get_all_sheets_for_compilation(context);
-        let mut last_log_time = Instant::now();
-
-        while let Some(cell_ref) = queue.pop_front() {
-            queue_set.remove(&cell_ref);
-            ops += 1;
-            if ops > max_ops {
-                println!("Circular dependency or too many updates detected");
-                break;
+        if let Some(dependents) = self
+            .dependencies
+            .get(&Dependency::LocalColumn(cell_ref.col))
+        {
+            for &dep in dependents {
+                f(dep);
             }
+        }
+    }
 
-            if ops % 50000 == 0 {
-                log::info!(
-                    "Sheet '{}' commit progress: {}/{} cells processed ({:.2?})",
-                    self.name,
-                    ops,
-                    initial_queue_len,
-                    last_log_time.elapsed()
-                );
-                last_log_time = Instant::now();
+    fn commit_single_cell(&mut self, cell_ref: CellRef, state: &mut CommitState<'_>) -> bool {
+        let old_val = self.get_result_data(&cell_ref);
+        let old_type = self.get_cell_type(&cell_ref);
+
+        let cell_type_hint = self
+            .columns
+            .get(cell_ref.col)
+            .and_then(|c| c.cell_types.get(cell_ref.row).copied())
+            .unwrap_or(CellType::Empty);
+
+        let mut detected_num_format: Option<String> = None;
+        let (
+            result,
+            new_deps,
+            compiled_to_cache,
+            mut final_cell_type,
+            is_volatile,
+            depends_on_col_count,
+        ) = {
+            let is_formula = self
+                .get_src_str_ref(&cell_ref)
+                .is_some_and(|s| s.starts_with('='));
+            if is_formula && state.compile_meta.is_none() {
+                state.compile_meta = Some(self.get_compile_meta(state.context));
             }
-
-            let cell_type_hint = self
-                .columns
-                .get(cell_ref.col)
-                .and_then(|c| c.cell_types.get(cell_ref.row).copied())
-                .unwrap_or(CellType::Empty);
-
-            let mut detected_num_format: Option<String> = None;
-            let (result, new_deps, compiled_to_cache, mut final_cell_type) = {
-                let src = self.get_src_str_ref(&cell_ref).unwrap_or("");
-                if !src.starts_with('=') && cell_type_hint == CellType::String {
-                    let val = if src.starts_with('"') && src.ends_with('"') && src.len() >= 2 {
-                        src[1..src.len() - 1].to_string()
-                    } else {
-                        src.to_string()
-                    };
-                    (ResultData::String(val), vec![], None, CellType::String)
-                } else if !src.starts_with('=') {
-                    let (res, c_type) = if let Some(stripped) = src.strip_prefix('\'') {
-                        (ResultData::String(stripped.to_string()), CellType::String)
-                    } else if matches!(
-                        cell_type_hint,
-                        CellType::DateTimeIso | CellType::DurationIso
-                    ) {
-                        (ResultData::String(src.to_string()), cell_type_hint)
-                    } else if cell_type_hint == CellType::DateTime {
-                        if let Ok(f) = src.trim().parse::<f64>() {
-                            (ResultData::Float(f), CellType::DateTime)
-                        } else if let Some((date, format)) =
-                            crate::core::date::parse_date_with_locale(
-                                src.trim_matches(' '),
-                                &self.locale,
-                            )
-                        {
-                            detected_num_format = Some(format.to_format_code());
-                            (
-                                ResultData::Float(crate::core::date::date_to_excel_serial(date)),
-                                CellType::DateTime,
-                            )
-                        } else if let Some(f) = crate::core::date_fn::parse_time_fraction(src) {
-                            (ResultData::Float(f), CellType::DateTime)
-                        } else {
-                            (ResultData::String(src.to_string()), CellType::String)
-                        }
-                    } else if cell_type_hint == CellType::Float {
-                        if let Ok(f) = src.trim().parse::<f64>()
-                            && f.is_finite()
-                        {
-                            (ResultData::Float(f), CellType::Float)
-                        } else {
-                            (ResultData::String(src.to_string()), CellType::String)
-                        }
-                    } else if cell_type_hint == CellType::Int {
-                        if let Ok(i) = src.trim().parse::<i64>() {
-                            (ResultData::Integer(i), CellType::Int)
-                        } else {
-                            (ResultData::String(src.to_string()), CellType::String)
-                        }
-                    } else if cell_type_hint == CellType::Bool {
-                        if src == "1" || src.eq_ignore_ascii_case("true") {
-                            (ResultData::Boolean(true), CellType::Bool)
-                        } else if src == "0" || src.eq_ignore_ascii_case("false") {
-                            (ResultData::Boolean(false), CellType::Bool)
-                        } else {
-                            (ResultData::String(src.to_string()), CellType::String)
-                        }
-                    } else if cell_type_hint == CellType::Error {
-                        (ResultData::Error(src.to_uppercase()), CellType::Error)
-                    } else if src.is_empty() {
-                        (ResultData::None, CellType::Empty)
-                    } else if src.starts_with('"') && src.ends_with('"') && src.len() >= 2 {
-                        (
-                            ResultData::String(src[1..src.len() - 1].to_string()),
-                            CellType::String,
-                        )
-                    } else if let Ok(i) = src.trim().parse::<i64>() {
-                        (ResultData::Integer(i), CellType::Int)
-                    } else if let Ok(f) = src.trim().parse::<f64>()
-                        && f.is_finite()
-                    {
-                        (ResultData::Float(f), CellType::Float)
-                    } else if crate::core::engine::result_data::is_excel_error_code(src) {
-                        (ResultData::Error(src.to_uppercase()), CellType::Error)
-                    } else if src.eq_ignore_ascii_case("true") {
-                        (ResultData::Boolean(true), CellType::Bool)
-                    } else if src.eq_ignore_ascii_case("false") {
-                        (ResultData::Boolean(false), CellType::Bool)
+            let src = self.get_src_str_ref(&cell_ref).unwrap_or("");
+            if !src.starts_with('=') && cell_type_hint == CellType::String {
+                let val = if src.starts_with('"') && src.ends_with('"') && src.len() >= 2 {
+                    src[1..src.len() - 1].to_string()
+                } else {
+                    src.to_string()
+                };
+                (
+                    ResultData::String(val),
+                    vec![],
+                    None,
+                    CellType::String,
+                    false,
+                    false,
+                )
+            } else if !src.starts_with('=') {
+                let (res, c_type) = if let Some(stripped) = src.strip_prefix('\'') {
+                    (ResultData::String(stripped.to_string()), CellType::String)
+                } else if matches!(
+                    cell_type_hint,
+                    CellType::DateTimeIso | CellType::DurationIso
+                ) {
+                    (ResultData::String(src.to_string()), cell_type_hint)
+                } else if cell_type_hint == CellType::DateTime {
+                    if let Ok(f) = src.trim().parse::<f64>() {
+                        (ResultData::Float(f), CellType::DateTime)
                     } else if let Some((date, format)) = crate::core::date::parse_date_with_locale(
                         src.trim_matches(' '),
                         &self.locale,
@@ -730,138 +899,414 @@ impl Sheet {
                         (ResultData::Float(f), CellType::DateTime)
                     } else {
                         (ResultData::String(src.to_string()), CellType::String)
-                    };
-                    (res, vec![], None, c_type)
-                } else {
-                    let compiled =
-                        crate::core::parser::compile_formula(src, &sheets_for_compilation);
-                    let eval_src =
-                        crate::core::parser::serialize_formula(&compiled, &sheets_for_compilation);
-                    let (res, deps) = match self.eval_with_row(
-                        &eval_src,
-                        context,
-                        Some(cell_ref.row),
-                        Some(cell_ref.col),
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => (ResultData::Error(e.to_string()), vec![]),
-                    };
-                    let final_res = if let ResultData::None = res {
-                        ResultData::Float(0.0)
-                    } else {
-                        res
-                    };
-                    let final_cell_type = match &final_res {
-                        ResultData::None => CellType::Empty,
-                        ResultData::Integer(_) => CellType::Int,
-                        ResultData::Float(_) => CellType::Float,
-                        ResultData::String(_) => CellType::String,
-                        ResultData::Boolean(_) => CellType::Bool,
-                        ResultData::Error(_) => CellType::Error,
-                        ResultData::List(_) | ResultData::Dict(_) => CellType::String,
-                    };
-                    (final_res, deps, Some(compiled), final_cell_type)
-                }
-            };
-
-            if let Some(src_str) = self.get_src_str_ref(&cell_ref)
-                && let Some(stripped) = src_str.strip_prefix('\'')
-            {
-                let stripped_str = stripped.to_string();
-                if let Some(col) = self.columns.get_mut(cell_ref.col)
-                    && cell_ref.row < col.src.len()
-                {
-                    col.src[cell_ref.row] = stripped_str;
-                }
-            }
-
-            if let Some(col) = self.columns.get_mut(cell_ref.col)
-                && cell_ref.row < col.compiled_src.len()
-            {
-                col.compiled_src[cell_ref.row] = compiled_to_cache.unwrap_or_default();
-            }
-
-            if let Some(old_deps) = self.dependencies_rev.remove(&cell_ref) {
-                for provider in old_deps {
-                    if let Some(dependents) = self.dependencies.get_mut(&provider) {
-                        dependents.remove(&cell_ref);
                     }
+                } else if cell_type_hint == CellType::Float {
+                    if let Ok(f) = src.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        (ResultData::Float(f), CellType::Float)
+                    } else {
+                        (ResultData::String(src.to_string()), CellType::String)
+                    }
+                } else if cell_type_hint == CellType::Int {
+                    if let Ok(i) = src.trim().parse::<i64>() {
+                        (ResultData::Integer(i), CellType::Int)
+                    } else {
+                        (ResultData::String(src.to_string()), CellType::String)
+                    }
+                } else if cell_type_hint == CellType::Bool {
+                    if src == "1" || src.eq_ignore_ascii_case("true") {
+                        (ResultData::Boolean(true), CellType::Bool)
+                    } else if src == "0" || src.eq_ignore_ascii_case("false") {
+                        (ResultData::Boolean(false), CellType::Bool)
+                    } else {
+                        (ResultData::String(src.to_string()), CellType::String)
+                    }
+                } else if cell_type_hint == CellType::Error {
+                    (ResultData::Error(src.to_uppercase()), CellType::Error)
+                } else if src.is_empty() {
+                    (ResultData::None, CellType::Empty)
+                } else if src.starts_with('"') && src.ends_with('"') && src.len() >= 2 {
+                    (
+                        ResultData::String(src[1..src.len() - 1].to_string()),
+                        CellType::String,
+                    )
+                } else if let Ok(i) = src.trim().parse::<i64>() {
+                    (ResultData::Integer(i), CellType::Int)
+                } else if let Ok(f) = src.trim().parse::<f64>()
+                    && f.is_finite()
+                {
+                    (ResultData::Float(f), CellType::Float)
+                } else if crate::core::engine::result_data::is_excel_error_code(src) {
+                    (ResultData::Error(src.to_uppercase()), CellType::Error)
+                } else if src.eq_ignore_ascii_case("true") {
+                    (ResultData::Boolean(true), CellType::Bool)
+                } else if src.eq_ignore_ascii_case("false") {
+                    (ResultData::Boolean(false), CellType::Bool)
+                } else if let Some((date, format)) =
+                    crate::core::date::parse_date_with_locale(src.trim_matches(' '), &self.locale)
+                {
+                    detected_num_format = Some(format.to_format_code());
+                    (
+                        ResultData::Float(crate::core::date::date_to_excel_serial(date)),
+                        CellType::DateTime,
+                    )
+                } else if let Some(f) = crate::core::date_fn::parse_time_fraction(src) {
+                    (ResultData::Float(f), CellType::DateTime)
+                } else {
+                    (ResultData::String(src.to_string()), CellType::String)
+                };
+                (res, vec![], None, c_type, false, false)
+            } else {
+                let meta = state.compile_meta.as_deref().unwrap_or(&[]);
+                let compiled = crate::core::parser::compile_formula_with_info(src, meta);
+                let eval_src = crate::core::parser::serialize_formula_with_info(&compiled, meta);
+                let (res, deps, is_volatile, depends_on_col_count) =
+                    match eval_src.strip_prefix('=') {
+                        Some(body) => match self.eval_excel_with_meta(
+                            body,
+                            state.context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                            state.vba_udfs.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false, false),
+                        },
+                        None => match self.eval_with_row(
+                            &eval_src,
+                            state.context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                        ) {
+                            Ok((r, d)) => (r, d, false, false),
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false, false),
+                        },
+                    };
+                let final_res = if let ResultData::None = res {
+                    ResultData::Float(0.0)
+                } else {
+                    res
+                };
+                let final_cell_type = match &final_res {
+                    ResultData::None => CellType::Empty,
+                    ResultData::Integer(_) => CellType::Int,
+                    ResultData::Float(_) => CellType::Float,
+                    ResultData::String(_) => CellType::String,
+                    ResultData::Boolean(_) => CellType::Bool,
+                    ResultData::Error(_) => CellType::Error,
+                    ResultData::List(_) | ResultData::Dict(_) => CellType::String,
+                };
+                (
+                    final_res,
+                    deps,
+                    Some(compiled),
+                    final_cell_type,
+                    is_volatile,
+                    depends_on_col_count,
+                )
+            }
+        };
+
+        if let Some(src_str) = self.get_src_str_ref(&cell_ref)
+            && let Some(stripped) = src_str.strip_prefix('\'')
+        {
+            let stripped_str = stripped.to_string();
+            if let Some(col) = self.columns.get_mut(cell_ref.col)
+                && cell_ref.row < col.src.len()
+            {
+                col.src[cell_ref.row] = stripped_str;
+            }
+        }
+
+        if let Some(col) = self.columns.get_mut(cell_ref.col)
+            && cell_ref.row < col.compiled_src.len()
+        {
+            col.compiled_src[cell_ref.row] = compiled_to_cache.unwrap_or_default();
+        }
+
+        if is_volatile {
+            self.volatile_cells.insert(cell_ref);
+        } else {
+            self.volatile_cells.remove(&cell_ref);
+        }
+        state
+            .details
+            .col_count_dep_updates
+            .push((cell_ref, depends_on_col_count));
+
+        if let Some(old_deps) = self.dependencies_rev.remove(&cell_ref) {
+            for provider in old_deps {
+                if let Some(dependents) = self.dependencies.get_mut(&provider) {
+                    dependents.remove(&cell_ref);
+                }
+                if matches!(
+                    provider,
+                    Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
+                ) {
+                    state
+                        .details
+                        .remote_dep_ops
+                        .push(RemoteDepOp::Remove(provider, cell_ref));
                 }
             }
+        }
 
-            if !new_deps.is_empty() {
-                let mut new_deps_set = HashSet::new();
-                for provider in new_deps {
-                    new_deps_set.insert(provider.clone());
+        if !new_deps.is_empty() {
+            let mut new_deps_set = HashSet::new();
+            for provider in new_deps {
+                if new_deps_set.insert(provider.clone()) {
+                    if matches!(
+                        provider,
+                        Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
+                    ) {
+                        state
+                            .details
+                            .remote_dep_ops
+                            .push(RemoteDepOp::Add(provider.clone(), cell_ref));
+                    }
                     self.dependencies
                         .entry(provider)
                         .or_default()
                         .insert(cell_ref);
                 }
-                self.dependencies_rev.insert(cell_ref, new_deps_set);
             }
+            self.dependencies_rev.insert(cell_ref, new_deps_set);
+        }
 
-            let inherited = if detected_num_format.is_some()
-                || !matches!(&result, ResultData::Float(_) | ResultData::Integer(_))
-            {
-                None
-            } else {
-                self.get_src_str_ref(&cell_ref)
-                    .and_then(|src| src.strip_prefix('='))
-                    .and_then(|body| crate::core::parser::parse_excel_formula(body).ok())
-                    .and_then(|ast| self.inherited_date_format(&ast))
-            };
-            if let Some(code) = detected_num_format.or(inherited) {
-                if matches!(&result, ResultData::Float(_) | ResultData::Integer(_)) {
-                    final_cell_type = CellType::DateTime;
+        let inherited = if detected_num_format.is_some()
+            || !matches!(&result, ResultData::Float(_) | ResultData::Integer(_))
+        {
+            None
+        } else {
+            self.get_src_str_ref(&cell_ref)
+                .and_then(|src| src.strip_prefix('='))
+                .and_then(|body| crate::core::parser::parse_excel_formula(body).ok())
+                .and_then(|ast| self.inherited_date_format(&ast))
+        };
+        if let Some(code) = detected_num_format.or(inherited) {
+            if matches!(&result, ResultData::Float(_) | ResultData::Integer(_)) {
+                final_cell_type = CellType::DateTime;
+            }
+            let existing = self
+                .get_cell_style(cell_ref.row, cell_ref.col)
+                .and_then(|s| s.num_format.clone());
+            if existing.is_none() {
+                self.update_cell_style(cell_ref.row, cell_ref.col, |style| {
+                    style.num_format = Some(code);
+                });
+            }
+        }
+
+        let value_changed = !old_val.exact_eq(&result) || old_type != final_cell_type;
+        if value_changed {
+            state
+                .details
+                .changed_initial
+                .entry(cell_ref)
+                .or_insert((old_val, old_type));
+        }
+
+        if let Some(col) = self.columns.get_mut(cell_ref.col)
+            && cell_ref.row < col.data.len()
+        {
+            col.cell_types[cell_ref.row] = final_cell_type;
+            col.data.set(cell_ref.row, result);
+            state.details.updated_cells.insert(cell_ref);
+        }
+
+        value_changed
+    }
+
+    pub(crate) fn commit_with_details(
+        &mut self,
+        context: Option<&Context>,
+    ) -> Result<CommitDetails, EngineError> {
+        let mut initial_dirty: Vec<CellRef> = Vec::new();
+        let mut initial_dirty_set: HashSet<CellRef> = HashSet::new();
+        let mut details = CommitDetails::default();
+
+        for (col_idx, col_data) in self.columns.iter_mut().enumerate() {
+            for row_idx in &col_data.dirty_indices {
+                let cell = CellRef::new(*row_idx, col_idx);
+                if initial_dirty_set.insert(cell) {
+                    initial_dirty.push(cell);
+                    details.updated_cells.insert(cell);
                 }
-                let existing = self
-                    .get_cell_style(cell_ref.row, cell_ref.col)
-                    .and_then(|s| s.num_format.clone());
-                if existing.is_none() {
-                    self.update_cell_style(cell_ref.row, cell_ref.col, |style| {
-                        style.num_format = Some(code);
-                    });
+            }
+            col_data.dirty_indices.clear();
+        }
+
+        let initial_queue_len = initial_dirty.len();
+        if initial_queue_len == 0 {
+            return Ok(details);
+        }
+
+        let vba_udfs: Option<HashSet<String>> = context.and_then(|c| c.vba_project).map(|p| {
+            crate::core::vba::public_udf_names(p)
+                .into_iter()
+                .map(|n| n.to_ascii_uppercase())
+                .collect()
+        });
+        let mut state = CommitState {
+            context,
+            vba_udfs,
+            compile_meta: None,
+            details,
+        };
+
+        let start_commit = Instant::now();
+        log::info!(
+            "Sheet '{}' commit starting for {} dirty cells",
+            self.name,
+            initial_queue_len
+        );
+        let mut max_ops = 10000usize.max(initial_queue_len.saturating_mul(3));
+        let mut ops = 0usize;
+        let mut hit_max_ops = false;
+        let mut last_log_time = Instant::now();
+
+        let mut queue: VecDeque<CellRef> = VecDeque::new();
+        let mut queue_set: HashSet<CellRef> = HashSet::new();
+
+        if !self.dependencies.is_empty() {
+            let mut reachable: HashSet<CellRef> = initial_dirty_set.clone();
+            let mut bfs: VecDeque<CellRef> = initial_dirty.iter().copied().collect();
+            let mut edges: HashMap<CellRef, Vec<CellRef>> = HashMap::new();
+            let mut in_degree: HashMap<CellRef, usize> =
+                initial_dirty.iter().map(|&c| (c, 0)).collect();
+
+            while let Some(u) = bfs.pop_front() {
+                let mut seen_targets: HashSet<CellRef> = HashSet::new();
+                let mut outgoing = Vec::new();
+                self.for_each_local_dependent(u, |v| {
+                    if seen_targets.insert(v) {
+                        outgoing.push(v);
+                        if reachable.insert(v) {
+                            in_degree.entry(v).or_insert(0);
+                            bfs.push_back(v);
+                        }
+                        *in_degree.entry(v).or_insert(0) += 1;
+                    }
+                });
+                if !outgoing.is_empty() {
+                    edges.insert(u, outgoing);
                 }
             }
 
-            if let Some(col) = self.columns.get_mut(cell_ref.col)
-                && cell_ref.row < col.data.len()
-            {
-                col.cell_types[cell_ref.row] = final_cell_type;
-                col.data.set(cell_ref.row, result.clone());
-                updated_cells.insert(cell_ref);
+            max_ops = max_ops.max(reachable.len().saturating_mul(3));
+
+            let mut ready: VecDeque<CellRef> = VecDeque::new();
+            for &cell in &initial_dirty {
+                if in_degree.get(&cell).copied().unwrap_or(0) == 0 {
+                    ready.push_back(cell);
+                }
             }
-            if let Some(comp_sheet) = sheets_for_compilation
-                .iter_mut()
-                .find(|s| s.name == self.name)
-                && let Some(col) = comp_sheet.columns.get_mut(cell_ref.col)
-                && cell_ref.row < col.data.len()
-            {
-                col.cell_types[cell_ref.row] = final_cell_type;
-                col.data.set(cell_ref.row, result);
+            for (&cell, &deg) in &in_degree {
+                if deg == 0 && !initial_dirty_set.contains(&cell) {
+                    ready.push_back(cell);
+                }
             }
 
-            let local_dep_key = Dependency::Local(cell_ref);
-            if let Some(dependents) = self.dependencies.get(&local_dep_key) {
-                for dependent in dependents {
-                    if !queue_set.contains(dependent) {
-                        queue.push_back(*dependent);
-                        queue_set.insert(*dependent);
+            let mut needs_eval: HashSet<CellRef> = initial_dirty_set.clone();
+            let mut processed_in_topo: HashSet<CellRef> = HashSet::new();
+
+            while let Some(cell_ref) = ready.pop_front() {
+                processed_in_topo.insert(cell_ref);
+                if needs_eval.remove(&cell_ref) {
+                    ops += 1;
+                    if ops > max_ops {
+                        println!("Circular dependency or too many updates detected");
+                        hit_max_ops = true;
+                        break;
+                    }
+                    if ops.is_multiple_of(50000) {
+                        log::info!(
+                            "Sheet '{}' commit progress: {}/{} cells processed ({:.2?})",
+                            self.name,
+                            ops,
+                            initial_queue_len,
+                            last_log_time.elapsed()
+                        );
+                        last_log_time = Instant::now();
+                    }
+
+                    let is_initial = initial_dirty_set.remove(&cell_ref);
+                    let value_changed = self.commit_single_cell(cell_ref, &mut state);
+                    if value_changed || is_initial {
+                        state.details.propagated_cells.insert(cell_ref);
+                        self.for_each_local_dependent(cell_ref, |dep| {
+                            if processed_in_topo.contains(&dep) || !reachable.contains(&dep) {
+                                if queue_set.insert(dep) {
+                                    queue.push_back(dep);
+                                }
+                            } else {
+                                needs_eval.insert(dep);
+                            }
+                        });
+                    }
+                }
+
+                if let Some(neighbors) = edges.get(&cell_ref) {
+                    for &v in neighbors {
+                        if let Some(deg) = in_degree.get_mut(&v) {
+                            *deg = deg.saturating_sub(1);
+                            if *deg == 0 {
+                                ready.push_back(v);
+                            }
+                        }
                     }
                 }
             }
 
-            let local_col_dep_key = Dependency::LocalColumn(cell_ref.col);
-            if let Some(dependents) = self.dependencies.get(&local_col_dep_key) {
-                for dependent in dependents {
-                    if !queue_set.contains(dependent) {
-                        queue.push_back(*dependent);
-                        queue_set.insert(*dependent);
+            if !hit_max_ops {
+                for cell in needs_eval {
+                    if !processed_in_topo.contains(&cell) && queue_set.insert(cell) {
+                        queue.push_back(cell);
                     }
+                }
+            }
+        } else {
+            for cell in initial_dirty {
+                if queue_set.insert(cell) {
+                    queue.push_back(cell);
                 }
             }
         }
+
+        if !hit_max_ops {
+            while let Some(cell_ref) = queue.pop_front() {
+                queue_set.remove(&cell_ref);
+                ops += 1;
+                if ops > max_ops {
+                    println!("Circular dependency or too many updates detected");
+                    break;
+                }
+                if ops.is_multiple_of(50000) {
+                    log::info!(
+                        "Sheet '{}' commit progress: {}/{} cells processed ({:.2?})",
+                        self.name,
+                        ops,
+                        initial_queue_len,
+                        last_log_time.elapsed()
+                    );
+                    last_log_time = Instant::now();
+                }
+
+                let is_initial = initial_dirty_set.remove(&cell_ref);
+                let value_changed = self.commit_single_cell(cell_ref, &mut state);
+
+                if value_changed || is_initial {
+                    state.details.propagated_cells.insert(cell_ref);
+                    self.for_each_local_dependent(cell_ref, |dep| {
+                        if queue_set.insert(dep) {
+                            queue.push_back(dep);
+                        }
+                    });
+                }
+            }
+        }
+
         if initial_queue_len > 0 {
             log::info!(
                 "Sheet '{}' commit finished. Processed {} cell updates. Total time: {:.2?}",
@@ -870,7 +1315,8 @@ impl Sheet {
                 start_commit.elapsed()
             );
         }
-        Ok(updated_cells)
+        state.details.eval_count = ops;
+        Ok(state.details)
     }
 
     /// Evaluates cell source text without storing it, as
@@ -917,8 +1363,25 @@ impl Sheet {
         row: Option<usize>,
         col: Option<usize>,
     ) -> Result<(ResultData, Vec<Dependency>), EngineError> {
+        let (result, deps, _, _) = self.eval_excel_with_meta(code, context, row, col, None)?;
+        Ok((result, deps))
+    }
+
+    fn eval_excel_with_meta(
+        &self,
+        code: &str,
+        context: Option<&Context>,
+        row: Option<usize>,
+        col: Option<usize>,
+        vba_udfs: Option<&HashSet<String>>,
+    ) -> Result<(ResultData, Vec<Dependency>, bool, bool), EngineError> {
         let ast = crate::core::parser::parse_excel_formula(code)
             .map_err(|e| EngineError::EvalError(EvalError::UnknownFunction(e)))?;
+
+        let mut visited_names = HashSet::new();
+        let is_volatile = ast_is_volatile(&ast, context, vba_udfs, &mut visited_names);
+        visited_names.clear();
+        let depends_on_col_count = ast_depends_on_col_count(&ast, context, &mut visited_names);
 
         let mut deps = Vec::new();
         let result = match self.evaluate_ast(&ast, context, row, col, &mut deps, &LetScope::Empty) {
@@ -930,7 +1393,7 @@ impl Sheet {
             }
             Err(e) => return Err(e),
         };
-        Ok((result, deps))
+        Ok((result, deps, is_volatile, depends_on_col_count))
     }
 
     fn reference_sheet_dims(
@@ -3053,6 +3516,7 @@ impl Sheet {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn materialize_range(
         &self,
         sheet_opt: &Option<String>,
@@ -3061,6 +3525,7 @@ impl Sheet {
         end_row: usize,
         end_col: usize,
         context: Option<&Context>,
+        mut deps: Option<&mut Vec<Dependency>>,
     ) -> Option<Vec<Vec<ResultData>>> {
         let is_self = match sheet_opt {
             Some(name) => name == &self.name,
@@ -3071,6 +3536,7 @@ impl Sheet {
         } else {
             context?.sheets.get(sheet_opt.as_ref()?)?
         };
+        let is_col_range = end_row == usize::MAX;
         let actual_end_row = if end_row == usize::MAX {
             source.row_count().saturating_sub(1)
         } else {
@@ -3084,11 +3550,38 @@ impl Sheet {
         if actual_end_row < start_row || actual_end_col < start_col {
             return Some(Vec::new());
         }
+        if let Some(deps_vec) = deps.as_deref_mut()
+            && is_col_range
+        {
+            for c in start_col..=actual_end_col {
+                if is_self {
+                    deps_vec.push(Dependency::LocalColumn(c));
+                } else {
+                    deps_vec.push(Dependency::RemoteColumn {
+                        sheet: source.name.clone(),
+                        col: c,
+                    });
+                }
+            }
+        }
         let mut grid = Vec::with_capacity(actual_end_row - start_row + 1);
         for r in start_row..=actual_end_row {
             let mut row = Vec::with_capacity(actual_end_col - start_col + 1);
             for c in start_col..=actual_end_col {
-                row.push(source.get_result_data(&CellRef::new(r, c)));
+                let cell_ref = CellRef::new(r, c);
+                if let Some(deps_vec) = deps.as_deref_mut()
+                    && !is_col_range
+                {
+                    if is_self {
+                        deps_vec.push(Dependency::Local(cell_ref));
+                    } else {
+                        deps_vec.push(Dependency::Remote {
+                            sheet: source.name.clone(),
+                            cell: cell_ref,
+                        });
+                    }
+                }
+                row.push(source.get_result_data(&cell_ref));
             }
             grid.push(row);
         }
@@ -3113,7 +3606,8 @@ impl Sheet {
             Some(v) => v,
             None => return Ok(ResultData::Error("#VALUE!".to_string())),
         };
-        let db = match self.materialize_range(&db_sheet, db_sr, db_sc, db_er, db_ec, context) {
+        let db = match self.materialize_range(&db_sheet, db_sr, db_sc, db_er, db_ec, context, None)
+        {
             Some(g) => g,
             None => return Ok(ResultData::Error("#REF!".to_string())),
         };
@@ -3124,6 +3618,7 @@ impl Sheet {
             crit_er,
             crit_ec,
             context,
+            None,
         ) {
             Some(g) => g,
             None => return Ok(ResultData::Error("#REF!".to_string())),
@@ -4090,7 +4585,13 @@ impl Sheet {
                             ))
                         } else {
                             match self.materialize_range(
-                                &sheet_opt, start_row, start_col, end_row, end_col, context,
+                                &sheet_opt,
+                                start_row,
+                                start_col,
+                                end_row,
+                                end_col,
+                                context,
+                                Some(deps),
                             ) {
                                 Some(grid) => {
                                     Ok(ResultData::List(grid.into_iter().flatten().collect()))
@@ -4145,7 +4646,13 @@ impl Sheet {
                     Ok(self.read_cell_with_deps(&sheet_opt, start_row, start_col, context, deps))
                 } else {
                     match self.materialize_range(
-                        &sheet_opt, start_row, start_col, end_row, end_col, context,
+                        &sheet_opt,
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        context,
+                        Some(deps),
                     ) {
                         Some(grid) => Ok(ResultData::List(grid.into_iter().flatten().collect())),
                         None => Ok(ResultData::Error("#REF!".to_string())),
@@ -4217,6 +4724,29 @@ impl Sheet {
             .map(|c| c.sheets.values().copied().collect())
             .unwrap_or_default();
         sheet_refs.push(self);
+
+        if let Ok((src_sheet, _, src_cols, src_rows)) =
+            crate::core::pivot::resolve_source(&sheet_refs, &pivot.source)
+        {
+            let is_src_self = src_sheet.id == self.id;
+            let header_row = match &pivot.source {
+                crate::core::pivot::PivotSource::Range { start_row, .. } => Some(*start_row),
+                crate::core::pivot::PivotSource::Table { .. } => None,
+            };
+            for r in header_row.into_iter().chain(src_rows) {
+                for &c in &src_cols {
+                    let cell_ref = CellRef::new(r, c);
+                    if is_src_self {
+                        deps.push(Dependency::Local(cell_ref));
+                    } else {
+                        deps.push(Dependency::Remote {
+                            sheet: src_sheet.name.clone(),
+                            cell: cell_ref,
+                        });
+                    }
+                }
+            }
+        }
 
         match crate::core::pivot::getpivotdata(&sheet_refs, pivot, &data_field, &criteria) {
             Ok(v) => Ok(v),

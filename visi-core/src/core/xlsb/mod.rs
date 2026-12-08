@@ -218,6 +218,8 @@ fn import_xlsb_data_inner(
                 tables: Vec::new(),
                 dependencies: std::collections::HashMap::new(),
                 dependencies_rev: std::collections::HashMap::new(),
+                volatile_cells: std::collections::HashSet::new(),
+                structural_epoch: 0,
                 uncommitted_actions: Vec::new(),
                 locale: crate::core::Locale::default(),
             },

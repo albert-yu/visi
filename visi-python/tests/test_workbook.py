@@ -602,3 +602,35 @@ def test_incremental_file_context_manager(tmp_path):
         final_wb = visi_core.Workbook.load(path)
         assert final_wb.get_cell(0, 0) == 200
         assert final_wb.get_cell(1, 0) == 300
+
+
+def test_evaluate_incremental_and_full():
+    wb = visi_core.Workbook()
+    wb.add_sheet("Second")
+    wb.set_cell(0, 0, "10", "Sheet1")
+    wb.set_cell(0, 1, "=A1*2", "Sheet1")
+    wb.set_cell(0, 0, "=Sheet1!B1+5", "Second")
+
+    r1 = wb.evaluate_incremental()
+    assert r1["full_recalc"] is True
+    assert r1["has_changes"] is True
+    assert wb.get_cell(0, 0, "Second") == 25
+
+    r_noop = wb.evaluate_incremental()
+    assert r_noop["full_recalc"] is False
+    assert r_noop["evaluated_cells"] == 0
+    assert r_noop["has_changes"] is False
+
+    wb.set_cell(0, 0, "15", "Sheet1")
+    r2 = wb.evaluate_incremental()
+    assert r2["full_recalc"] is False
+    assert r2["evaluated_cells"] == 3
+    assert r2["changed_cell_count"] == 3
+    assert wb.get_cell(0, 0, "Second") == 35
+
+    wb.invalidate_calc_cache()
+    r3 = wb.evaluate_incremental()
+    assert r3["full_recalc"] is True
+
+    wb.evaluate_full()
+    assert wb.get_cell(0, 0, "Second") == 35

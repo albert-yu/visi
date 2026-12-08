@@ -9,7 +9,7 @@ use visi_engine::core::typecheck::{
 use visi_engine::core::{
     CellRef, Context, PivotArea, VbaModuleKind, col_idx_to_letters, value_field_labels,
 };
-use visi_engine::{IncrementalWriteReport, WorkbookFormat, WorkbookManager};
+use visi_engine::{EvalReport, IncrementalWriteReport, WorkbookFormat, WorkbookManager};
 
 use crate::enums::{
     parse_cell_type, parse_chart_type, parse_pivot_agg, parse_pivot_area, parse_vba_module_kind,
@@ -28,6 +28,23 @@ fn report_to_py<'py>(
     d.set_item("modified_parts", &report.modified_parts)?;
     d.set_item("added_parts", &report.added_parts)?;
     d.set_item("removed_parts", &report.removed_parts)?;
+    Ok(d)
+}
+
+fn eval_report_to_py<'py>(py: Python<'py>, report: &EvalReport) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("full_recalc", report.full_recalc)?;
+    d.set_item("evaluated_cells", report.evaluated_cells)?;
+    d.set_item("has_changes", report.has_changes())?;
+    d.set_item("changed_cell_count", report.changed_cell_count())?;
+    let sheets = PyList::empty(py);
+    for entry in &report.changed_cells {
+        let sd = PyDict::new(py);
+        sd.set_item("sheet", &entry.sheet)?;
+        sd.set_item("cells", &entry.cells)?;
+        sheets.append(sd)?;
+    }
+    d.set_item("changed_cells", sheets)?;
     Ok(d)
 }
 
@@ -172,6 +189,20 @@ impl Workbook {
         Ok(())
     }
 
+    fn evaluate_full(&mut self) -> PyResult<()> {
+        self.inner.evaluate_full().map_err(Wrapped)?;
+        Ok(())
+    }
+
+    fn evaluate_incremental<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let report = self.inner.evaluate_incremental().map_err(Wrapped)?;
+        eval_report_to_py(py, &report)
+    }
+
+    fn invalidate_calc_cache(&mut self) {
+        self.inner.invalidate_calc_cache();
+    }
+
     #[pyo3(signature = (*, sheet=None, cell=None, range=None))]
     fn typecheck<'py>(
         &self,
@@ -281,6 +312,11 @@ impl Workbook {
         let idx = self.sheet_idx(sheet)?;
         let s = &self.inner.sheets[idx];
         Ok((s.row_count(), s.col_count()))
+    }
+
+    fn add_sheet(&mut self, name: &str) -> PyResult<()> {
+        self.inner.add_sheet(name).map_err(Wrapped)?;
+        Ok(())
     }
 
     #[pyo3(signature = (row, col, value, sheet=None, cell_type=None))]

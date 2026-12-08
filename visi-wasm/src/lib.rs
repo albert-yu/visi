@@ -256,6 +256,19 @@ export interface IncrementalWriteResult {
   bytes: Uint8Array;
   report: IncrementalWriteReport;
 }
+
+export interface SheetChangedCells {
+  sheet: string;
+  cells: [number, number][];
+}
+
+export interface EvalReport {
+  fullRecalc: boolean;
+  evaluatedCells: number;
+  hasChanges: boolean;
+  changedCellCount: number;
+  changedCells: SheetChangedCells[];
+}
 "#;
 
 #[derive(Serialize)]

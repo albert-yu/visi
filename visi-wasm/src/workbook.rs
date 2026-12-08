@@ -153,6 +153,23 @@ struct TypecheckReport {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct JsSheetChangedCells {
+    sheet: String,
+    cells: Vec<[usize; 2]>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsEvalReport {
+    full_recalc: bool,
+    evaluated_cells: usize,
+    has_changes: bool,
+    changed_cell_count: usize,
+    changed_cells: Vec<JsSheetChangedCells>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct JsIncrementalWriteReport {
     format: String,
     full_rewrite: bool,
@@ -583,6 +600,37 @@ impl Workbook {
     pub fn evaluate(&mut self) -> WasmResult<()> {
         self.inner.evaluate().map_err(Wrapped)?;
         Ok(())
+    }
+
+    #[wasm_bindgen(js_name = evaluateFull)]
+    pub fn evaluate_full(&mut self) -> WasmResult<()> {
+        self.inner.evaluate_full().map_err(Wrapped)?;
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = evaluateIncremental)]
+    pub fn evaluate_incremental(&mut self) -> WasmResult<JsValue> {
+        let report = self.inner.evaluate_incremental().map_err(Wrapped)?;
+        let js_report = JsEvalReport {
+            full_recalc: report.full_recalc,
+            evaluated_cells: report.evaluated_cells,
+            has_changes: report.has_changes(),
+            changed_cell_count: report.changed_cell_count(),
+            changed_cells: report
+                .changed_cells
+                .into_iter()
+                .map(|s| JsSheetChangedCells {
+                    sheet: s.sheet,
+                    cells: s.cells.into_iter().map(|(r, c)| [r, c]).collect(),
+                })
+                .collect(),
+        };
+        to_js_value(&js_report)
+    }
+
+    #[wasm_bindgen(js_name = invalidateCalcCache)]
+    pub fn invalidate_calc_cache(&mut self) {
+        self.inner.invalidate_calc_cache();
     }
 
     #[wasm_bindgen(js_name = detectCircularReferences)]

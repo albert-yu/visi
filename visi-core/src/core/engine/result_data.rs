@@ -33,6 +33,29 @@ pub enum ResultData {
     Error(String),
 }
 
+impl ResultData {
+    pub(crate) fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ResultData::None, ResultData::None) => true,
+            (ResultData::Boolean(a), ResultData::Boolean(b)) => a == b,
+            (ResultData::Integer(a), ResultData::Integer(b)) => a == b,
+            (ResultData::Float(a), ResultData::Float(b)) => a.to_bits() == b.to_bits(),
+            (ResultData::String(a), ResultData::String(b)) => a == b,
+            (ResultData::Error(a), ResultData::Error(b)) => a == b,
+            (ResultData::List(a), ResultData::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.exact_eq(y))
+            }
+            (ResultData::Dict(a), ResultData::Dict(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|((k1, v1), (k2, v2))| k1.exact_eq(k2) && v1.exact_eq(v2))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for ResultData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -2641,6 +2641,7 @@ mod tests {
             locale: crate::core::locale::Locale::default(),
             date1904: false,
             source_package: None,
+            calc_state: Default::default(),
         };
         let s = &mut wb.sheets[0];
         for (row, (a, b)) in [(1, 10), (2, 20), (3, 30)].into_iter().enumerate() {
@@ -3213,6 +3214,7 @@ mod tests {
             locale: crate::core::locale::Locale::default(),
             date1904: false,
             source_package: None,
+            calc_state: Default::default(),
         };
         let s = &mut wb.sheets[0];
         for row in 0..10 {
@@ -3687,6 +3689,7 @@ mod tests {
             locale: crate::core::locale::Locale::default(),
             date1904: false,
             source_package: None,
+            calc_state: Default::default(),
         };
         let rows: [[&str; 3]; 4] = [
             ["Region", "Product", "Amount"],
@@ -4016,6 +4019,7 @@ mod tests {
             locale: crate::core::locale::Locale::default(),
             date1904: false,
             source_package: None,
+            calc_state: Default::default(),
         };
         let rows: [[&str; 3]; 7] = [
             ["Region", "Product", "Amount"],
