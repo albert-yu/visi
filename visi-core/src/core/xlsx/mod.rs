@@ -251,6 +251,8 @@ fn import_xlsx_from_parsed(
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -1602,6 +1604,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -1885,6 +1889,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2039,6 +2045,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2351,6 +2359,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2406,6 +2416,8 @@ mod tests {
                 tables: Vec::new(),
                 dependencies: std::collections::HashMap::new(),
                 dependencies_rev: std::collections::HashMap::new(),
+                volatile_cells: std::collections::HashSet::new(),
+                structural_epoch: 0,
                 uncommitted_actions: Vec::new(),
                 locale: crate::core::locale::Locale::default(),
             };
@@ -2530,6 +2542,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2571,6 +2585,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2614,6 +2630,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -2653,6 +2671,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };
@@ -3008,6 +3028,8 @@ mod tests {
             tables: Vec::new(),
             dependencies: std::collections::HashMap::new(),
             dependencies_rev: std::collections::HashMap::new(),
+            volatile_cells: std::collections::HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions: Vec::new(),
             locale: crate::core::locale::Locale::default(),
         };

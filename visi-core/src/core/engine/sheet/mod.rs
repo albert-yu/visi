@@ -12,6 +12,98 @@ use super::cell::{
 };
 use super::column::DataColumn;
 use super::result_data::ResultData;
+
+pub(crate) struct CommitDetails {
+    pub(crate) updated_cells: HashSet<CellRef>,
+    pub(crate) removed_remote_deps: Vec<(Dependency, CellRef)>,
+    pub(crate) added_remote_deps: Vec<(Dependency, CellRef)>,
+}
+
+fn is_volatile_function_name(name: &str, vba_udfs: Option<&HashSet<String>>) -> bool {
+    let upper = name.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("_XLFN.").unwrap_or(&upper);
+    if matches!(
+        stripped,
+        "NOW"
+            | "TODAY"
+            | "RAND"
+            | "RANDBETWEEN"
+            | "RANDARRAY"
+            | "INDIRECT"
+            | "OFFSET"
+            | "CELL"
+            | "INFO"
+    ) {
+        return true;
+    }
+    if let Some(udfs) = vba_udfs
+        && udfs.contains(stripped)
+    {
+        return true;
+    }
+    false
+}
+
+fn ast_is_volatile(
+    expr: &crate::core::parser::Expr,
+    context: Option<&Context>,
+    vba_udfs: Option<&HashSet<String>>,
+    visited_names: &mut HashSet<String>,
+) -> bool {
+    use crate::core::parser::Expr;
+    match expr {
+        Expr::FunctionCall { name, args } => {
+            if is_volatile_function_name(name, vba_udfs) {
+                return true;
+            }
+            args.iter()
+                .any(|a| ast_is_volatile(a, context, vba_udfs, visited_names))
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            ast_is_volatile(left, context, vba_udfs, visited_names)
+                || ast_is_volatile(right, context, vba_udfs, visited_names)
+        }
+        Expr::UnaryOp { expr, .. } => ast_is_volatile(expr, context, vba_udfs, visited_names),
+        Expr::List(items) => items
+            .iter()
+            .any(|item| ast_is_volatile(item, context, vba_udfs, visited_names)),
+        Expr::Slice { expr, start, end } => {
+            ast_is_volatile(expr, context, vba_udfs, visited_names)
+                || start
+                    .as_deref()
+                    .is_some_and(|e| ast_is_volatile(e, context, vba_udfs, visited_names))
+                || end
+                    .as_deref()
+                    .is_some_and(|e| ast_is_volatile(e, context, vba_udfs, visited_names))
+        }
+        Expr::Identifier(name) => {
+            if let Some(ctx) = context {
+                let key = name.to_ascii_uppercase();
+                if visited_names.insert(key) {
+                    for dn in ctx.defined_names {
+                        if dn.name.eq_ignore_ascii_case(name) {
+                            let body = dn.formula.strip_prefix('=').unwrap_or(&dn.formula);
+                            if let Ok(dn_ast) = crate::core::parser::parse_excel_formula(body)
+                                && ast_is_volatile(&dn_ast, context, vba_udfs, visited_names)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Error(_)
+        | Expr::CellRef { .. }
+        | Expr::RangeRef { .. }
+        | Expr::StructuredRef { .. } => false,
+    }
+}
+
 /// Context for evaluating expressions, containing references to other sheets
 #[derive(Default)]
 pub struct Context<'a> {
@@ -448,6 +540,10 @@ pub struct Sheet {
     /// dropped when its formula changes
     #[serde(skip, default)]
     pub dependencies_rev: HashMap<CellRef, HashSet<Dependency>>,
+    #[serde(skip, default)]
+    pub(crate) volatile_cells: HashSet<CellRef>,
+    #[serde(skip, default)]
+    pub(crate) structural_epoch: u64,
     /// Edits made since the last commit, for callers that want to observe or
     /// replay them.
     #[serde(skip)]
@@ -540,6 +636,8 @@ impl Sheet {
             tables: Vec::new(),
             dependencies: HashMap::new(),
             dependencies_rev: HashMap::new(),
+            volatile_cells: HashSet::new(),
+            structural_epoch: 0,
             uncommitted_actions,
             locale: crate::core::locale::Locale::default(),
         }
@@ -573,17 +671,47 @@ impl Sheet {
 
     /// Queues every cell for recomputation on the next [`Sheet::commit`].
     pub fn mark_all_dirty(&mut self) {
+        self.volatile_cells.clear();
         for col in &mut self.columns {
             col.dirty_indices.clear();
             col.dirty_indices.extend(0..col.src.len());
         }
     }
 
+    pub(crate) fn has_dirty_cells(&self) -> bool {
+        self.columns.iter().any(|c| !c.dirty_indices.is_empty())
+    }
+
+    pub(crate) fn mark_cell_dirty(&mut self, cell: CellRef) {
+        if let Some(col) = self.columns.get_mut(cell.col)
+            && cell.row < col.src.len()
+        {
+            col.mark_dirty(cell.row);
+        }
+    }
+
+    pub(crate) fn mark_volatile_dirty(&mut self) {
+        let cells: Vec<CellRef> = self.volatile_cells.iter().copied().collect();
+        for cell in cells {
+            self.mark_cell_dirty(cell);
+        }
+    }
+
     /// Commit all changed src items with a context for sheet lookups
     pub fn commit(&mut self, context: Option<&Context>) -> Result<HashSet<CellRef>, EngineError> {
+        self.commit_with_details(context)
+            .map(|details| details.updated_cells)
+    }
+
+    pub(crate) fn commit_with_details(
+        &mut self,
+        context: Option<&Context>,
+    ) -> Result<CommitDetails, EngineError> {
         let mut queue: VecDeque<CellRef> = VecDeque::new();
         let mut queue_set: HashSet<CellRef> = HashSet::new();
         let mut updated_cells: HashSet<CellRef> = HashSet::new();
+        let mut removed_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
+        let mut added_remote_deps: Vec<(Dependency, CellRef)> = Vec::new();
 
         for (col_idx, col_data) in self.columns.iter_mut().enumerate() {
             for row_idx in &col_data.dirty_indices {
@@ -597,8 +725,19 @@ impl Sheet {
 
         let initial_queue_len = queue.len();
         if initial_queue_len == 0 {
-            return Ok(updated_cells);
+            return Ok(CommitDetails {
+                updated_cells,
+                removed_remote_deps,
+                added_remote_deps,
+            });
         }
+
+        let vba_udfs: Option<HashSet<String>> = context.and_then(|c| c.vba_project).map(|p| {
+            crate::core::vba::public_udf_names(p)
+                .into_iter()
+                .map(|n| n.to_ascii_uppercase())
+                .collect()
+        });
 
         let start_commit = Instant::now();
         log::info!(
@@ -638,7 +777,7 @@ impl Sheet {
                 .unwrap_or(CellType::Empty);
 
             let mut detected_num_format: Option<String> = None;
-            let (result, new_deps, compiled_to_cache, mut final_cell_type) = {
+            let (result, new_deps, compiled_to_cache, mut final_cell_type, is_volatile) = {
                 let src = self.get_src_str_ref(&cell_ref).unwrap_or("");
                 if !src.starts_with('=') && cell_type_hint == CellType::String {
                     let val = if src.starts_with('"') && src.ends_with('"') && src.len() >= 2 {
@@ -646,7 +785,13 @@ impl Sheet {
                     } else {
                         src.to_string()
                     };
-                    (ResultData::String(val), vec![], None, CellType::String)
+                    (
+                        ResultData::String(val),
+                        vec![],
+                        None,
+                        CellType::String,
+                        false,
+                    )
                 } else if !src.starts_with('=') {
                     let (res, c_type) = if let Some(stripped) = src.strip_prefix('\'') {
                         (ResultData::String(stripped.to_string()), CellType::String)
@@ -731,20 +876,32 @@ impl Sheet {
                     } else {
                         (ResultData::String(src.to_string()), CellType::String)
                     };
-                    (res, vec![], None, c_type)
+                    (res, vec![], None, c_type, false)
                 } else {
                     let compiled =
                         crate::core::parser::compile_formula(src, &sheets_for_compilation);
                     let eval_src =
                         crate::core::parser::serialize_formula(&compiled, &sheets_for_compilation);
-                    let (res, deps) = match self.eval_with_row(
-                        &eval_src,
-                        context,
-                        Some(cell_ref.row),
-                        Some(cell_ref.col),
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => (ResultData::Error(e.to_string()), vec![]),
+                    let (res, deps, is_volatile) = match eval_src.strip_prefix('=') {
+                        Some(body) => match self.eval_excel_with_volatility(
+                            body,
+                            context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                            vba_udfs.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false),
+                        },
+                        None => match self.eval_with_row(
+                            &eval_src,
+                            context,
+                            Some(cell_ref.row),
+                            Some(cell_ref.col),
+                        ) {
+                            Ok((r, d)) => (r, d, false),
+                            Err(e) => (ResultData::Error(e.to_string()), vec![], false),
+                        },
                     };
                     let final_res = if let ResultData::None = res {
                         ResultData::Float(0.0)
@@ -760,7 +917,13 @@ impl Sheet {
                         ResultData::Error(_) => CellType::Error,
                         ResultData::List(_) | ResultData::Dict(_) => CellType::String,
                     };
-                    (final_res, deps, Some(compiled), final_cell_type)
+                    (
+                        final_res,
+                        deps,
+                        Some(compiled),
+                        final_cell_type,
+                        is_volatile,
+                    )
                 }
             };
 
@@ -781,10 +944,22 @@ impl Sheet {
                 col.compiled_src[cell_ref.row] = compiled_to_cache.unwrap_or_default();
             }
 
+            if is_volatile {
+                self.volatile_cells.insert(cell_ref);
+            } else {
+                self.volatile_cells.remove(&cell_ref);
+            }
+
             if let Some(old_deps) = self.dependencies_rev.remove(&cell_ref) {
                 for provider in old_deps {
                     if let Some(dependents) = self.dependencies.get_mut(&provider) {
                         dependents.remove(&cell_ref);
+                    }
+                    if matches!(
+                        provider,
+                        Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
+                    ) {
+                        removed_remote_deps.push((provider, cell_ref));
                     }
                 }
             }
@@ -792,11 +967,18 @@ impl Sheet {
             if !new_deps.is_empty() {
                 let mut new_deps_set = HashSet::new();
                 for provider in new_deps {
-                    new_deps_set.insert(provider.clone());
-                    self.dependencies
-                        .entry(provider)
-                        .or_default()
-                        .insert(cell_ref);
+                    if new_deps_set.insert(provider.clone()) {
+                        if matches!(
+                            provider,
+                            Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
+                        ) {
+                            added_remote_deps.push((provider.clone(), cell_ref));
+                        }
+                        self.dependencies
+                            .entry(provider)
+                            .or_default()
+                            .insert(cell_ref);
+                    }
                 }
                 self.dependencies_rev.insert(cell_ref, new_deps_set);
             }
@@ -870,7 +1052,11 @@ impl Sheet {
                 start_commit.elapsed()
             );
         }
-        Ok(updated_cells)
+        Ok(CommitDetails {
+            updated_cells,
+            removed_remote_deps,
+            added_remote_deps,
+        })
     }
 
     /// Evaluates cell source text without storing it, as
@@ -917,8 +1103,23 @@ impl Sheet {
         row: Option<usize>,
         col: Option<usize>,
     ) -> Result<(ResultData, Vec<Dependency>), EngineError> {
+        let (result, deps, _) = self.eval_excel_with_volatility(code, context, row, col, None)?;
+        Ok((result, deps))
+    }
+
+    fn eval_excel_with_volatility(
+        &self,
+        code: &str,
+        context: Option<&Context>,
+        row: Option<usize>,
+        col: Option<usize>,
+        vba_udfs: Option<&HashSet<String>>,
+    ) -> Result<(ResultData, Vec<Dependency>, bool), EngineError> {
         let ast = crate::core::parser::parse_excel_formula(code)
             .map_err(|e| EngineError::EvalError(EvalError::UnknownFunction(e)))?;
+
+        let mut visited_names = HashSet::new();
+        let is_volatile = ast_is_volatile(&ast, context, vba_udfs, &mut visited_names);
 
         let mut deps = Vec::new();
         let result = match self.evaluate_ast(&ast, context, row, col, &mut deps, &LetScope::Empty) {
@@ -930,7 +1131,7 @@ impl Sheet {
             }
             Err(e) => return Err(e),
         };
-        Ok((result, deps))
+        Ok((result, deps, is_volatile))
     }
 
     fn reference_sheet_dims(
