@@ -314,6 +314,11 @@ impl Workbook {
         Ok((s.row_count(), s.col_count()))
     }
 
+    fn add_sheet(&mut self, name: &str) -> PyResult<()> {
+        self.inner.add_sheet(name).map_err(Wrapped)?;
+        Ok(())
+    }
+
     #[pyo3(signature = (row, col, value, sheet=None, cell_type=None))]
     fn set_cell(
         &mut self,
