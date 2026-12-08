@@ -13,13 +13,17 @@ use super::cell::{
 use super::column::DataColumn;
 use super::result_data::ResultData;
 
+pub(crate) enum RemoteDepOp {
+    Add(Dependency, CellRef),
+    Remove(Dependency, CellRef),
+}
+
 #[derive(Default)]
 pub(crate) struct CommitDetails {
     pub(crate) updated_cells: HashSet<CellRef>,
     pub(crate) changed_cells: HashSet<CellRef>,
     pub(crate) propagated_cells: HashSet<CellRef>,
-    pub(crate) removed_remote_deps: Vec<(Dependency, CellRef)>,
-    pub(crate) added_remote_deps: Vec<(Dependency, CellRef)>,
+    pub(crate) remote_dep_ops: Vec<RemoteDepOp>,
     pub(crate) eval_count: usize,
 }
 
@@ -967,7 +971,10 @@ impl Sheet {
                     provider,
                     Dependency::Remote { .. } | Dependency::RemoteColumn { .. }
                 ) {
-                    state.details.removed_remote_deps.push((provider, cell_ref));
+                    state
+                        .details
+                        .remote_dep_ops
+                        .push(RemoteDepOp::Remove(provider, cell_ref));
                 }
             }
         }
@@ -982,8 +989,8 @@ impl Sheet {
                     ) {
                         state
                             .details
-                            .added_remote_deps
-                            .push((provider.clone(), cell_ref));
+                            .remote_dep_ops
+                            .push(RemoteDepOp::Add(provider.clone(), cell_ref));
                     }
                     self.dependencies
                         .entry(provider)

@@ -177,55 +177,55 @@ impl CalcState {
     fn apply_remote_diff(
         &mut self,
         dependent_sheet_id: u64,
-        removed: Vec<(Dependency, CellRef)>,
-        added: Vec<(Dependency, CellRef)>,
+        ops: Vec<crate::core::engine::sheet::RemoteDepOp>,
     ) {
-        for (dep, cell) in removed {
-            match dep {
-                Dependency::Remote {
-                    sheet,
-                    cell: provider_cell,
-                } => {
-                    let key = (sheet.to_ascii_lowercase(), provider_cell);
-                    if let Some(set) = self.remote_cell_deps.get_mut(&key) {
-                        set.remove(&(dependent_sheet_id, cell));
-                        if set.is_empty() {
-                            self.remote_cell_deps.remove(&key);
+        use crate::core::engine::sheet::RemoteDepOp;
+        for op in ops {
+            match op {
+                RemoteDepOp::Remove(dep, cell) => match dep {
+                    Dependency::Remote {
+                        sheet,
+                        cell: provider_cell,
+                    } => {
+                        let key = (sheet.to_ascii_lowercase(), provider_cell);
+                        if let Some(set) = self.remote_cell_deps.get_mut(&key) {
+                            set.remove(&(dependent_sheet_id, cell));
+                            if set.is_empty() {
+                                self.remote_cell_deps.remove(&key);
+                            }
                         }
                     }
-                }
-                Dependency::RemoteColumn { sheet, col } => {
-                    let key = (sheet.to_ascii_lowercase(), col);
-                    if let Some(set) = self.remote_col_deps.get_mut(&key) {
-                        set.remove(&(dependent_sheet_id, cell));
-                        if set.is_empty() {
-                            self.remote_col_deps.remove(&key);
+                    Dependency::RemoteColumn { sheet, col } => {
+                        let key = (sheet.to_ascii_lowercase(), col);
+                        if let Some(set) = self.remote_col_deps.get_mut(&key) {
+                            set.remove(&(dependent_sheet_id, cell));
+                            if set.is_empty() {
+                                self.remote_col_deps.remove(&key);
+                            }
                         }
                     }
-                }
-                Dependency::Local(_) | Dependency::LocalColumn(_) => {}
-            }
-        }
-        for (dep, cell) in added {
-            match dep {
-                Dependency::Remote {
-                    sheet,
-                    cell: provider_cell,
-                } => {
-                    let key = (sheet.to_ascii_lowercase(), provider_cell);
-                    self.remote_cell_deps
-                        .entry(key)
-                        .or_default()
-                        .insert((dependent_sheet_id, cell));
-                }
-                Dependency::RemoteColumn { sheet, col } => {
-                    let key = (sheet.to_ascii_lowercase(), col);
-                    self.remote_col_deps
-                        .entry(key)
-                        .or_default()
-                        .insert((dependent_sheet_id, cell));
-                }
-                Dependency::Local(_) | Dependency::LocalColumn(_) => {}
+                    Dependency::Local(_) | Dependency::LocalColumn(_) => {}
+                },
+                RemoteDepOp::Add(dep, cell) => match dep {
+                    Dependency::Remote {
+                        sheet,
+                        cell: provider_cell,
+                    } => {
+                        let key = (sheet.to_ascii_lowercase(), provider_cell);
+                        self.remote_cell_deps
+                            .entry(key)
+                            .or_default()
+                            .insert((dependent_sheet_id, cell));
+                    }
+                    Dependency::RemoteColumn { sheet, col } => {
+                        let key = (sheet.to_ascii_lowercase(), col);
+                        self.remote_col_deps
+                            .entry(key)
+                            .or_default()
+                            .insert((dependent_sheet_id, cell));
+                    }
+                    Dependency::Local(_) | Dependency::LocalColumn(_) => {}
+                },
             }
         }
     }
@@ -1108,11 +1108,8 @@ impl WorkbookManager {
                     }
                     self.calc_state.last_eval_count += details.eval_count;
                     prop.changed_by_sheet[i].extend(details.changed_cells);
-                    self.calc_state.apply_remote_diff(
-                        sheet_id,
-                        details.removed_remote_deps,
-                        details.added_remote_deps,
-                    );
+                    self.calc_state
+                        .apply_remote_diff(sheet_id, details.remote_dep_ops);
                     let dependents = self
                         .calc_state
                         .collect_dependents(&sheet_name_lower, &details.propagated_cells);
@@ -3505,6 +3502,25 @@ mod tests {
         let r_ext = wb.evaluate_incremental().unwrap();
         assert!(r_ext.full_recalc);
         assert_matches_full_eval(&mut wb);
+    }
+
+    #[test]
+    fn incremental_eval_does_not_leak_phantom_remote_deps_within_same_commit() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Other").unwrap();
+        wb.set_cell(1, 0, 0, "5".to_string());
+        wb.set_cell(0, 0, 0, "=IF(B1=0, Other!A1, 99)".to_string());
+        wb.set_cell(0, 0, 1, "1".to_string());
+
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, 0, 0, 99.0);
+        assert!(wb.calc_state.remote_cell_deps.is_empty());
+
+        wb.set_cell(1, 0, 0, "50".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_eq!(r.evaluated_cells, 1);
+        assert_cell_f64(&wb, 0, 0, 0, 99.0);
     }
 
     #[test]
