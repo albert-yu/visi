@@ -1049,8 +1049,9 @@ impl Sheet {
             self.name,
             initial_queue_len
         );
-        let max_ops = 10000.max(initial_queue_len * 3);
+        let mut max_ops = 10000usize.max(initial_queue_len.saturating_mul(3));
         let mut ops = 0usize;
+        let mut hit_max_ops = false;
         let mut last_log_time = Instant::now();
 
         let mut queue: VecDeque<CellRef> = VecDeque::new();
@@ -1081,6 +1082,8 @@ impl Sheet {
                 }
             }
 
+            max_ops = max_ops.max(reachable.len().saturating_mul(3));
+
             let mut ready: VecDeque<CellRef> = VecDeque::new();
             for &cell in &initial_dirty {
                 if in_degree.get(&cell).copied().unwrap_or(0) == 0 {
@@ -1102,6 +1105,7 @@ impl Sheet {
                     ops += 1;
                     if ops > max_ops {
                         println!("Circular dependency or too many updates detected");
+                        hit_max_ops = true;
                         break;
                     }
                     if ops.is_multiple_of(50000) {
@@ -1146,9 +1150,11 @@ impl Sheet {
                 }
             }
 
-            for cell in needs_eval {
-                if !processed_in_topo.contains(&cell) && queue_set.insert(cell) {
-                    queue.push_back(cell);
+            if !hit_max_ops {
+                for cell in needs_eval {
+                    if !processed_in_topo.contains(&cell) && queue_set.insert(cell) {
+                        queue.push_back(cell);
+                    }
                 }
             }
         } else {
@@ -1159,37 +1165,39 @@ impl Sheet {
             }
         }
 
-        while let Some(cell_ref) = queue.pop_front() {
-            queue_set.remove(&cell_ref);
-            ops += 1;
-            if ops > max_ops {
-                println!("Circular dependency or too many updates detected");
-                break;
-            }
-            if ops.is_multiple_of(50000) {
-                log::info!(
-                    "Sheet '{}' commit progress: {}/{} cells processed ({:.2?})",
-                    self.name,
-                    ops,
-                    initial_queue_len,
-                    last_log_time.elapsed()
-                );
-                last_log_time = Instant::now();
-            }
+        if !hit_max_ops {
+            while let Some(cell_ref) = queue.pop_front() {
+                queue_set.remove(&cell_ref);
+                ops += 1;
+                if ops > max_ops {
+                    println!("Circular dependency or too many updates detected");
+                    break;
+                }
+                if ops.is_multiple_of(50000) {
+                    log::info!(
+                        "Sheet '{}' commit progress: {}/{} cells processed ({:.2?})",
+                        self.name,
+                        ops,
+                        initial_queue_len,
+                        last_log_time.elapsed()
+                    );
+                    last_log_time = Instant::now();
+                }
 
-            let is_initial = initial_dirty_set.remove(&cell_ref);
-            let value_changed = self.commit_single_cell(cell_ref, &mut state);
+                let is_initial = initial_dirty_set.remove(&cell_ref);
+                let value_changed = self.commit_single_cell(cell_ref, &mut state);
 
-            if value_changed {
-                state.details.changed_cells.insert(cell_ref);
-            }
-            if value_changed || is_initial {
-                state.details.propagated_cells.insert(cell_ref);
-                self.for_each_local_dependent(cell_ref, |dep| {
-                    if queue_set.insert(dep) {
-                        queue.push_back(dep);
-                    }
-                });
+                if value_changed {
+                    state.details.changed_cells.insert(cell_ref);
+                }
+                if value_changed || is_initial {
+                    state.details.propagated_cells.insert(cell_ref);
+                    self.for_each_local_dependent(cell_ref, |dep| {
+                        if queue_set.insert(dep) {
+                            queue.push_back(dep);
+                        }
+                    });
+                }
             }
         }
 

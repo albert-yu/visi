@@ -3301,6 +3301,26 @@ mod tests {
     }
 
     #[test]
+    fn incremental_eval_handles_fanout_exceeding_10k_dependents() {
+        let count = 10_200usize;
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.sheets[0].ensure_capacity(count - 1, 1);
+        wb.sheets[0].columns[0].src[0] = "5".to_string();
+        for r in 0..count {
+            wb.sheets[0].columns[1].src[r] = "=A1+1".to_string();
+        }
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 0, count - 1, 1, 6.0);
+
+        wb.set_cell(0, 0, 0, "42".to_string());
+        let r = wb.evaluate_incremental().unwrap();
+        assert!(!r.full_recalc);
+        assert_eq!(r.evaluated_cells, count + 1);
+        assert_cell_f64(&wb, 0, 0, 1, 43.0);
+        assert_cell_f64(&wb, 0, count - 1, 1, 43.0);
+    }
+
+    #[test]
     #[ignore]
     fn bench_incremental_vs_full_eval_10k_cells() {
         let rows = 5000usize;
