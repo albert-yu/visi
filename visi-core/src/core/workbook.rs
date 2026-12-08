@@ -999,9 +999,27 @@ impl WorkbookManager {
             pt.last_output_end_col.hash(&mut h);
             format!("{:?}", pt.source).hash(&mut h);
             pt.row_fields.len().hash(&mut h);
+            for f in &pt.row_fields {
+                f.column.hash(&mut h);
+                f.subtotal.hash(&mut h);
+            }
             pt.col_fields.len().hash(&mut h);
+            for f in &pt.col_fields {
+                f.column.hash(&mut h);
+                f.subtotal.hash(&mut h);
+            }
             pt.value_fields.len().hash(&mut h);
+            for f in &pt.value_fields {
+                f.column.hash(&mut h);
+                format!("{:?}", f.aggregation).hash(&mut h);
+                f.custom_name.hash(&mut h);
+            }
             pt.filter_fields.len().hash(&mut h);
+            for f in &pt.filter_fields {
+                f.column.hash(&mut h);
+                f.selected_values.hash(&mut h);
+                f.multiple_selection.hash(&mut h);
+            }
         }
 
         if enable_macros && let Some(vba) = &self.vba_project {
@@ -3318,6 +3336,59 @@ mod tests {
         assert_eq!(r.evaluated_cells, count + 1);
         assert_cell_f64(&wb, 0, 0, 1, 43.0);
         assert_cell_f64(&wb, 0, count - 1, 1, 43.0);
+    }
+
+    #[test]
+    fn incremental_eval_tracks_getpivotdata_source_cells_and_pivot_field_mutations() {
+        let mut wb = WorkbookManager::new_empty().unwrap();
+        wb.add_sheet("Report").unwrap();
+        wb.set_cell(0, 0, 0, "Region".to_string());
+        wb.set_cell(0, 0, 1, "Amount".to_string());
+        wb.set_cell(0, 1, 0, "East".to_string());
+        wb.set_cell(0, 1, 1, "10".to_string());
+        wb.set_cell(0, 2, 0, "East".to_string());
+        wb.set_cell(0, 2, 1, "20".to_string());
+        wb.evaluate().unwrap();
+
+        wb.add_pivot_table_from_range(
+            "P1",
+            Some("Sheet1"),
+            0,
+            0,
+            2,
+            1,
+            Some("Report"),
+            0,
+            0,
+            true,
+            true,
+        )
+        .unwrap();
+        wb.add_pivot_field("P1", PivotArea::Row, "Region", None)
+            .unwrap();
+        wb.add_pivot_field("P1", PivotArea::Value, "Amount", Some(PivotAggregation::Sum))
+            .unwrap();
+
+        wb.set_cell(
+            1,
+            10,
+            0,
+            "=GETPIVOTDATA(\"Amount\", A1, \"Region\", \"East\")".to_string(),
+        );
+        wb.evaluate().unwrap();
+        assert_cell_f64(&wb, 1, 10, 0, 30.0);
+
+        wb.set_cell(0, 1, 1, "50".to_string());
+        let r_src = wb.evaluate_incremental().unwrap();
+        assert!(!r_src.full_recalc);
+        assert_cell_f64(&wb, 1, 10, 0, 70.0);
+        assert_matches_full_eval(&mut wb);
+
+        wb.pivot_tables[0].value_fields[0].aggregation = PivotAggregation::Average;
+        let r_mut = wb.evaluate_incremental().unwrap();
+        assert!(r_mut.full_recalc);
+        assert_cell_f64(&wb, 1, 10, 0, 35.0);
+        assert_matches_full_eval(&mut wb);
     }
 
     #[test]

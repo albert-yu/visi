@@ -4573,6 +4573,29 @@ impl Sheet {
             .unwrap_or_default();
         sheet_refs.push(self);
 
+        if let Ok((src_sheet, _, src_cols, src_rows)) =
+            crate::core::pivot::resolve_source(&sheet_refs, &pivot.source)
+        {
+            let is_src_self = src_sheet.id == self.id;
+            let header_row = match &pivot.source {
+                crate::core::pivot::PivotSource::Range { start_row, .. } => Some(*start_row),
+                crate::core::pivot::PivotSource::Table { .. } => None,
+            };
+            for r in header_row.into_iter().chain(src_rows) {
+                for &c in &src_cols {
+                    let cell_ref = CellRef::new(r, c);
+                    if is_src_self {
+                        deps.push(Dependency::Local(cell_ref));
+                    } else {
+                        deps.push(Dependency::Remote {
+                            sheet: src_sheet.name.clone(),
+                            cell: cell_ref,
+                        });
+                    }
+                }
+            }
+        }
+
         match crate::core::pivot::getpivotdata(&sheet_refs, pivot, &data_field, &criteria) {
             Ok(v) => Ok(v),
             Err(e) => Ok(ResultData::Error(e)),
