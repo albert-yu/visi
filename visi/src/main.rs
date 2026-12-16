@@ -2,17 +2,18 @@ use serde_json::json;
 use std::io::IsTerminal;
 use visi::cli::{
     CellTypeArg, ChartArgs, ChartSubcommands, ChartTypeArg, CheckArgs, Cli, ColArgs,
-    ColSubcommands, Commands, EvalArgs, ExportArgs, ExportFormat, ImportArgs, InfoArgs, MacroArgs,
-    MacroCheckArgs, MacroRunArgs, MacroSubcommands, OutputFormat, PivotAggArg, PivotAreaArg,
-    PivotArgs, PivotSubcommands, ReadArgs, RowArgs, RowSubcommands, SetArgs, SheetArgs,
-    SheetSubcommands, StyleArgs, StyleCellArgs, StyleSubcommands, StyleTableArgs, TableArgs,
-    TableSubcommands, VbaModuleKindArg,
+    ColSubcommands, Commands, DiffArgs, DiffFormat, EvalArgs, ExportArgs, ExportFormat, ImportArgs,
+    InfoArgs, MacroArgs, MacroCheckArgs, MacroRunArgs, MacroSubcommands, OutputFormat, PivotAggArg,
+    PivotAreaArg, PivotArgs, PivotSubcommands, ReadArgs, RowArgs, RowSubcommands, SetArgs,
+    SheetArgs, SheetSubcommands, StyleArgs, StyleCellArgs, StyleSubcommands, StyleTableArgs,
+    TableArgs, TableSubcommands, VbaModuleKindArg,
 };
+use visi::diff::{render_diff, resolve_color, resolve_diff_inputs};
 use visi::engine::{WorkbookFile, WorkbookManager};
 use visi::format::{get_cell_display_val, render_grid};
 use visi::utils::{
-    EXIT_ENGINE_ERROR, EXIT_IO_ERROR, EXIT_USAGE_ERROR, col_idx_to_letters, col_letters_to_idx,
-    exit_with_error, parse_cell_ref, parse_range_ref, parse_row_spec,
+    EXIT_DIFF_FOUND, EXIT_ENGINE_ERROR, EXIT_IO_ERROR, EXIT_USAGE_ERROR, col_idx_to_letters,
+    col_letters_to_idx, exit_with_error, parse_cell_ref, parse_range_ref, parse_row_spec,
 };
 use visi_core::core::chart::ChartType;
 use visi_core::core::typecheck::{FormulaDiagnosticKind, FormulaDiagnosticSeverity, check_formula};
@@ -56,6 +57,7 @@ fn main() {
         Commands::Style(args) => handle_style(args, quiet),
         Commands::Import(args) => handle_import(args, quiet, locale),
         Commands::Export(args) => handle_export(args),
+        Commands::Diff(args) => handle_diff(args, quiet, locale),
     }
 }
 
@@ -2307,6 +2309,110 @@ fn handle_export(args: ExportArgs) {
         });
     } else {
         print!("{}", rendered);
+    }
+}
+
+fn handle_diff(args: DiffArgs, quiet: bool, locale: Option<visi_core::core::Locale>) {
+    if let Some(tol) = args.tolerance
+        && (!tol.is_finite() || tol < 0.0)
+    {
+        exit_with_error(
+            format!("--tolerance must be a finite non-negative number, got '{tol}'"),
+            EXIT_USAGE_ERROR,
+        );
+    }
+
+    let mut inputs = resolve_diff_inputs(&args).unwrap_or_else(|(msg, code)| {
+        exit_with_error(msg, code);
+    });
+
+    if let Some(loc) = locale {
+        inputs.before.set_locale(loc.clone());
+        inputs.after.set_locale(loc);
+    }
+
+    if args.eval && !args.formulas_only {
+        if !inputs.before.sheets.is_empty() {
+            inputs.before.evaluate().unwrap_or_else(|e| {
+                exit_with_error(
+                    format!(
+                        "Formula evaluation failed for '{}': {}",
+                        inputs.before_label, e
+                    ),
+                    EXIT_ENGINE_ERROR,
+                );
+            });
+        }
+        if !inputs.after.sheets.is_empty() {
+            inputs.after.evaluate().unwrap_or_else(|e| {
+                exit_with_error(
+                    format!(
+                        "Formula evaluation failed for '{}': {}",
+                        inputs.after_label, e
+                    ),
+                    EXIT_ENGINE_ERROR,
+                );
+            });
+        }
+    }
+
+    let mut sheets_filter = if args.sheet.is_empty() {
+        None
+    } else {
+        Some(args.sheet.clone())
+    };
+    let sheet_pair = match (args.before_sheet.clone(), args.after_sheet.clone()) {
+        (Some(b), Some(a)) => Some((b, a)),
+        _ => None,
+    };
+
+    let range = args.range.as_ref().map(|r_str| {
+        let (s_name, sr, sc, er, ec) = parse_range_ref(r_str).unwrap_or_else(|e| {
+            exit_with_error(e, EXIT_USAGE_ERROR);
+        });
+        if let Some(name) = s_name
+            && sheets_filter.is_none()
+            && sheet_pair.is_none()
+        {
+            sheets_filter = Some(vec![name]);
+        }
+        visi_core::core::diff::CellRange::new(sr, sc, er, ec)
+    });
+
+    let options = visi_core::core::diff::DiffOptions {
+        sheets: sheets_filter,
+        sheet_pair,
+        range,
+        compare_values: !args.formulas_only,
+        compare_formulas: !args.values_only,
+        compare_styles: args.styles || args.all,
+        compare_layout: args.layout || args.all,
+        compare_objects: !args.cells_only,
+        float_tolerance: args.tolerance,
+        ignore_case: args.ignore_case,
+        ignore_whitespace: args.ignore_whitespace,
+        max_cell_diffs: args.max_changes,
+    };
+
+    let diff = inputs.before.diff(&inputs.after, &options);
+    let format = if args.json {
+        DiffFormat::Json
+    } else {
+        args.format.unwrap_or(DiffFormat::Text)
+    };
+    let color = format != DiffFormat::Json && resolve_color(args.color);
+    let rendered = render_diff(
+        &diff,
+        &inputs.before_label,
+        &inputs.after_label,
+        format,
+        color,
+        quiet,
+    );
+    print!("{rendered}");
+
+    if args.exit_code && diff.has_changes() {
+        std::process::exit(EXIT_DIFF_FOUND);
     }
 }
 

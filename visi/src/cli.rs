@@ -73,6 +73,9 @@ pub enum Commands {
 
     /// Export a worksheet to CSV, TSV, or JSON format
     Export(ExportArgs),
+
+    #[usage(help = "Compare two Excel workbooks or git revisions and display differences")]
+    Diff(DiffArgs),
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +98,21 @@ pub enum ExportFormat {
     Tsv,
     /// JSON format
     Json,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffFormat {
+    Text,
+    Table,
+    Summary,
+    Json,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1222,4 +1240,168 @@ pub struct StyleTableArgs {
     /// Save updated workbook in-place
     #[usage(short = 'i', long)]
     pub in_place: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    #[usage(
+        help = "Workbook paths to compare (<BEFORE> <AFTER>, <FILE> with --rev, or git external-diff args with --git)"
+    )]
+    pub files: Vec<String>,
+
+    #[usage(
+        long,
+        conflicts = "--rev",
+        help = "Parse git external diff driver arguments (path old-file old-hex old-mode new-file new-hex new-mode)"
+    )]
+    pub git: bool,
+
+    #[usage(
+        long,
+        conflicts = "--git",
+        value_name = "SPEC",
+        help = "Compare git revision(s) of a single file (<REV>, <A>..<B>, or <A>...<B>)"
+    )]
+    pub rev: Option<String>,
+
+    #[usage(
+        long = "label-before",
+        value_name = "LABEL",
+        help = "Custom display label for the before workbook"
+    )]
+    pub label_before: Option<String>,
+
+    #[usage(
+        long = "label-after",
+        value_name = "LABEL",
+        help = "Custom display label for the after workbook"
+    )]
+    pub label_after: Option<String>,
+
+    #[usage(
+        short,
+        long,
+        conflicts = "--before-sheet",
+        help = "Restrict diff to specific worksheet name(s)"
+    )]
+    pub sheet: Vec<String>,
+
+    #[usage(
+        long = "before-sheet",
+        requires = "--after-sheet",
+        conflicts = "--sheet",
+        help = "Worksheet name in the before workbook for cross-sheet comparison"
+    )]
+    pub before_sheet: Option<String>,
+
+    #[usage(
+        long = "after-sheet",
+        requires = "--before-sheet",
+        conflicts = "--sheet",
+        help = "Worksheet name in the after workbook for cross-sheet comparison"
+    )]
+    pub after_sheet: Option<String>,
+
+    #[usage(
+        short,
+        long,
+        help = "Restrict cell comparison to an A1 range (e.g. A1:D20 or Sheet1!A1:D20)"
+    )]
+    pub range: Option<String>,
+
+    #[usage(
+        short,
+        long,
+        value_enum,
+        conflicts = "--json",
+        help = "Output display format [text, table, summary, json]"
+    )]
+    pub format: Option<DiffFormat>,
+
+    #[usage(
+        long,
+        conflicts = "--format",
+        help = "Format diff output as JSON (shorthand for --format json)"
+    )]
+    pub json: bool,
+
+    #[usage(
+        long,
+        default = "true",
+        negate = "--no-eval",
+        help = "Evaluate formulas in both workbooks before diffing"
+    )]
+    pub eval: bool,
+
+    #[usage(
+        long = "values-only",
+        conflicts = "--formulas-only",
+        help = "Compare evaluated cell values only; ignore formula text changes"
+    )]
+    pub values_only: bool,
+
+    #[usage(
+        long = "formulas-only",
+        conflicts = "--values-only",
+        help = "Compare raw formulas and inputs only; skip evaluation"
+    )]
+    pub formulas_only: bool,
+
+    #[usage(long, help = "Include cell formatting style differences")]
+    pub styles: bool,
+
+    #[usage(
+        long,
+        help = "Include row heights, column widths, hidden axes, merged cells, and freeze panes"
+    )]
+    pub layout: bool,
+
+    #[usage(long, help = "Include cells, objects, styles, and layout differences")]
+    pub all: bool,
+
+    #[usage(
+        long = "cells-only",
+        help = "Omit workbook and sheet objects (tables, charts, pivots, names, comments, macros)"
+    )]
+    pub cells_only: bool,
+
+    #[usage(
+        long,
+        value_name = "EPSILON",
+        help = "Absolute numeric tolerance for floating-point comparisons"
+    )]
+    pub tolerance: Option<f64>,
+
+    #[usage(
+        long = "ignore-case",
+        help = "Compare string cell values case-insensitively"
+    )]
+    pub ignore_case: bool,
+
+    #[usage(
+        long = "ignore-whitespace",
+        help = "Trim leading and trailing whitespace when comparing string values"
+    )]
+    pub ignore_whitespace: bool,
+
+    #[usage(
+        long = "max-changes",
+        value_name = "N",
+        help = "Maximum number of detailed cell changes to report per sheet"
+    )]
+    pub max_changes: Option<usize>,
+
+    #[usage(
+        long,
+        value_enum,
+        default = "auto",
+        help = "Colorize terminal output [auto, always, never]"
+    )]
+    pub color: ColorChoice,
+
+    #[usage(
+        long = "exit-code",
+        help = "Exit with status 1 if differences are found, 0 if identical"
+    )]
+    pub exit_code: bool,
 }
