@@ -11,6 +11,7 @@ use visi_engine::core::{
 };
 use visi_engine::{EvalReport, IncrementalWriteReport, WorkbookFormat, WorkbookManager};
 
+use crate::diff::{build_diff_options, workbook_diff_to_py};
 use crate::enums::{
     parse_cell_type, parse_chart_type, parse_pivot_agg, parse_pivot_area, parse_vba_module_kind,
 };
@@ -295,6 +296,58 @@ impl Workbook {
         result.set_item("warning_count", warning_count)?;
         result.set_item("diagnostics", diagnostics)?;
         Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        other,
+        *,
+        sheets=None,
+        sheet_pair=None,
+        range=None,
+        compare_values=true,
+        compare_formulas=true,
+        compare_styles=false,
+        compare_layout=false,
+        compare_objects=true,
+        float_tolerance=None,
+        ignore_case=false,
+        ignore_whitespace=false,
+        max_cell_diffs=None,
+    ))]
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: &Workbook,
+        sheets: Option<Vec<String>>,
+        sheet_pair: Option<(String, String)>,
+        range: Option<&Bound<'py, PyAny>>,
+        compare_values: bool,
+        compare_formulas: bool,
+        compare_styles: bool,
+        compare_layout: bool,
+        compare_objects: bool,
+        float_tolerance: Option<f64>,
+        ignore_case: bool,
+        ignore_whitespace: bool,
+        max_cell_diffs: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let options = build_diff_options(
+            sheets,
+            sheet_pair,
+            range,
+            compare_values,
+            compare_formulas,
+            compare_styles,
+            compare_layout,
+            compare_objects,
+            float_tolerance,
+            ignore_case,
+            ignore_whitespace,
+            max_cell_diffs,
+        )?;
+        let result = self.inner.diff(&other.inner, &options);
+        workbook_diff_to_py(py, &result)
     }
 
     #[getter]

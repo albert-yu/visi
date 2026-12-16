@@ -624,3 +624,174 @@ test("incremental evaluate report and cache invalidation", () => {
 
   wb.free();
 });
+
+test("diff identical and self", () => {
+  const wb = new Workbook();
+  wb.setCell(0, 0, "10");
+  wb.setCell(0, 1, "=A1*2");
+  wb.evaluate();
+
+  const selfDiff = wb.diff(wb);
+  assert.equal(selfDiff.hasChanges, false);
+  assert.deepEqual(selfDiff.sheets, []);
+  assert.equal(selfDiff.summary.totalCellChanges, 0);
+  assert.equal(selfDiff.summary.totalObjectChanges, 0);
+
+  const clone = wb.roundtrip();
+  clone.evaluate();
+  const cloneDiff = wb.diff(clone);
+  assert.equal(cloneDiff.hasChanges, false);
+
+  wb.free();
+  clone.free();
+});
+
+test("diff cells, formulas, styles, and errors", () => {
+  const before = new Workbook();
+  before.setCell(0, 0, "10");
+  before.setCell(0, 1, "=A1*2");
+  before.setCell(1, 0, "old");
+  before.setCell(1, 1, "styled");
+  before.setCellStyle(1, 1, { bold: true });
+  before.evaluate();
+
+  const after = new Workbook();
+  after.setCell(0, 0, "15");
+  after.setCell(0, 1, "=A1*3");
+  after.setCell(0, 2, "=1/0");
+  after.setCell(1, 1, "styled");
+  after.setCellStyle(1, 1, { bold: false, italic: true });
+  after.evaluate();
+
+  const diff = before.diff(after, { compareStyles: true });
+  assert.equal(diff.hasChanges, true);
+  assert.equal(diff.summary.sheetsModified, 1);
+  assert.equal(diff.summary.cellsAdded, 1);
+  assert.equal(diff.summary.cellsRemoved, 1);
+  assert.equal(diff.summary.cellsModified, 2);
+  assert.equal(diff.summary.cellsStyleOnly, 1);
+  assert.equal(diff.summary.totalCellChanges, 5);
+
+  const sheet = diff.sheets[0];
+  assert.equal(sheet.name, "Sheet1");
+  assert.equal(sheet.status, "modified");
+  const byCell = Object.fromEntries(sheet.cells.map((c) => [c.cell, c]));
+
+  assert.equal(byCell.A1.row, 0);
+  assert.equal(byCell.A1.col, 0);
+  assert.equal(byCell.A1.kind, "modified");
+  assert.equal(byCell.A1.valueChanged, true);
+  assert.equal(byCell.A1.before.value, 10);
+  assert.equal(byCell.A1.after.value, 15);
+
+  assert.equal(byCell.B1.formulaChanged, true);
+  assert.equal(byCell.B1.before.formula, "=A1*2");
+  assert.equal(byCell.B1.after.formula, "=A1*3");
+  assert.equal(byCell.B1.after.value, 45);
+
+  assert.equal(byCell.C1.kind, "added");
+  assert.equal(byCell.C1.before, null);
+  assert.equal(isCellError(byCell.C1.after.value), true);
+  assert.equal(byCell.C1.after.value.code, "#DIV/0!");
+  assert.equal(byCell.C1.after.cellType, "error");
+
+  assert.equal(byCell.A2.kind, "removed");
+  assert.equal(byCell.A2.after, null);
+  assert.equal(byCell.A2.before.value, "old");
+
+  assert.equal(byCell.B2.kind, "style_only");
+  assert.equal(byCell.B2.styleChanged, true);
+  assert.equal(byCell.B2.before.style.bold, true);
+  assert.equal(byCell.B2.after.style.italic, true);
+  assert.ok(byCell.B2.styleChanges.length >= 1);
+
+  before.free();
+  after.free();
+});
+
+test("diff options, objects, and validation", () => {
+  const before = new Workbook();
+  before.addSheet("Second");
+  before.setCell(0, 0, "1.000", "Sheet1");
+  before.setCell(0, 1, "  Hello  ", "Sheet1");
+  before.setCell(1, 0, "10", "Sheet1");
+  before.setCell(0, 0, "100", "Second");
+  before.addChart("Sheet1", "column", "Sheet1!A1:A2", { title: "Old" });
+  before.addMacro("Mod1", 'Attribute VB_Name = "Mod1"\nPublic Sub Hi()\n  x = 1\nEnd Sub\n');
+  before.evaluate();
+
+  const after = new Workbook();
+  after.addSheet("Second");
+  after.addSheet("Extra");
+  after.setCell(0, 0, "1.005", "Sheet1");
+  after.setCell(0, 1, "hello", "Sheet1");
+  after.setCell(1, 0, "20", "Sheet1");
+  after.setCell(0, 0, "200", "Second");
+  after.addChart("Sheet1", "column", "Sheet1!A1:A2", { title: "New" });
+  after.addMacro("Mod1", 'Attribute VB_Name = "Mod1"\nPublic Sub Hi()\n  x = 2\nEnd Sub\n');
+  after.evaluate();
+
+  const tol = before.diff(after, {
+    sheets: ["Sheet1"],
+    floatTolerance: 0.01,
+    ignoreCase: true,
+    ignoreWhitespace: true,
+  });
+  assert.equal(tol.hasChanges, true);
+  assert.equal(tol.sheets.length, 1);
+  assert.deepEqual(
+    tol.sheets[0].cells.map((c) => c.cell),
+    ["A2"],
+  );
+
+  const rangeTuple = before.diff(after, { sheets: ["Sheet1"], range: [0, 0, 0, 0] });
+  assert.deepEqual(
+    rangeTuple.sheets[0].cells.map((c) => c.cell),
+    ["A1"],
+  );
+
+  const rangeA1 = before.diff(after, { range: "Second!A1:A1" });
+  assert.equal(rangeA1.sheets.length, 1);
+  assert.equal(rangeA1.sheets[0].name, "Second");
+  assert.deepEqual(
+    rangeA1.sheets[0].cells.map((c) => c.cell),
+    ["A1"],
+  );
+
+  const capped = before.diff(after, { sheets: ["Sheet1"], maxCellDiffs: 1 });
+  assert.equal(capped.sheets[0].cellsTruncated, true);
+  assert.equal(capped.sheets[0].totalCellChanges, 3);
+  assert.equal(capped.sheets[0].cells.length, 1);
+
+  const pair = before.diff(after, { sheetPair: ["Sheet1", "Second"] });
+  assert.equal(pair.hasChanges, true);
+  assert.equal(pair.sheets[0].beforeName, "Sheet1");
+  assert.equal(pair.sheets[0].afterName, "Second");
+
+  const full = before.diff(after);
+  assert.equal(full.summary.sheetsAdded, 1);
+  assert.equal(full.summary.chartsChanged, 1);
+  assert.equal(full.summary.vbaModulesChanged, 1);
+  assert.equal(full.summary.totalObjectChanges, 2);
+  assert.equal(full.charts[0].kind, "modified");
+  assert.equal(full.charts[0].after.chartType, "column");
+  assert.equal(full.vbaModules[0].name, "Mod1");
+  assert.equal(full.vbaModules[0].kind, "modified");
+  assert.equal(full.vbaModules[0].afterKind, "standard");
+  assert.ok(full.vbaModules[0].sourceHunks.length >= 1);
+
+  const noObjs = before.diff(after, { compareObjects: false });
+  assert.deepEqual(noObjs.charts, []);
+  assert.deepEqual(noObjs.vbaModules, []);
+
+  assert.throws(
+    () => before.diff(after, { sheets: ["Sheet1"], sheetPair: ["Sheet1", "Second"] }),
+    /InvalidArgument/,
+  );
+  assert.throws(() => before.diff(after, { floatTolerance: -1 }), /InvalidArgument/);
+  assert.throws(() => before.diff(after, { range: [2, 0, 1, 0] }), /InvalidArgument/);
+  assert.throws(() => before.diff(after, { range: "not_a_range" }), /InvalidArgument/);
+
+  before.free();
+  after.free();
+});

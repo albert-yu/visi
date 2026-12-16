@@ -1,6 +1,7 @@
 use pyo3::prelude::*;
 use visi_engine::{WorkbookFormat, WorkbookManager};
 
+mod diff;
 mod enums;
 mod errors;
 mod value;

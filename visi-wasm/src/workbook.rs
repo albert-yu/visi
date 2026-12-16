@@ -13,6 +13,7 @@ use visi_engine::core::{
 use visi_engine::{WorkbookFormat, WorkbookManager};
 use wasm_bindgen::prelude::*;
 
+use crate::diff::{JsDiffOptions, build_diff_options, workbook_diff_to_js};
 use crate::enums::{
     parse_cell_type, parse_chart_type, parse_pivot_agg, parse_pivot_area, parse_vba_module_kind,
     parse_workbook_format,
@@ -115,7 +116,7 @@ enum CellSelector {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RangeSelector {
+pub(crate) enum RangeSelector {
     Bounds((usize, usize, usize, usize)),
     A1(String),
 }
@@ -754,6 +755,13 @@ impl Workbook {
             warning_count_camel: warning_count,
             diagnostics,
         })
+    }
+
+    pub fn diff(&self, other: &Workbook, options: Option<JsValue>) -> WasmResult<JsValue> {
+        let js_opts: JsDiffOptions = from_js_opt(options)?;
+        let opts = build_diff_options(js_opts)?;
+        let result = self.inner.diff(&other.inner, &opts);
+        workbook_diff_to_js(&result)
     }
 
     #[wasm_bindgen(getter, js_name = sheetNames)]
