@@ -1364,6 +1364,14 @@ impl WorkbookManager {
         }
     }
 
+    pub fn diff(
+        &self,
+        other: &WorkbookManager,
+        options: &crate::core::diff::DiffOptions,
+    ) -> crate::core::diff::WorkbookDiff {
+        crate::core::diff::diff_workbooks(self, other, options)
+    }
+
     pub fn ensure_capacity(&mut self, sheet_idx: usize, target_row: usize, target_col: usize) {
         if sheet_idx >= self.sheets.len() {
             return;

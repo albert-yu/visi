@@ -4,6 +4,8 @@ pub mod chart;
 pub(crate) mod csv_import;
 pub(crate) mod date;
 pub(crate) mod date_fn;
+#[doc = "Structured workbook and worksheet diffing."]
+pub mod diff;
 #[doc = "Spreadsheet engine types for cells, columns, sheets, and evaluation."]
 pub mod engine;
 pub(crate) mod engineering;
@@ -53,6 +55,13 @@ pub use date::{
     DateFormat, EXCEL_1904_EPOCH_OFFSET, SimpleDate, StringCase, date_to_excel_serial,
     date_to_excel_serial_with_epoch, excel_serial_to_date, excel_serial_to_date_with_epoch,
     format_date, is_date_code, parse_date, parse_date_with_locale, render_date_code,
+};
+pub use diff::{
+    AxisDiff, CellDiff, CellDiffKind, CellRange, CellSnapshot, ChartSnapshot, DefinedNameSnapshot,
+    DiffOptions, DiffSummary, ObjectChangeKind, ObjectDiff, PivotSnapshot, PivotSourceSnapshot,
+    PropertyChange, SetChange, SetChangeKind, SheetDiff, SheetDiffStatus, TableSnapshot,
+    TextDiffHunk, TextDiffLine, TextDiffLineKind, VbaModuleDiff, WorkbookDiff, diff_sheets,
+    diff_workbooks,
 };
 pub use engine::{
     ArrayFormulaEntry, ArrayFormulaKind, Bitmask, CellComment, CellHyperlink, CellRef, CellType,

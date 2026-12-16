@@ -7,6 +7,7 @@ use visi_engine::core::{
 use visi_engine::{WorkbookManager, detect_workbook_format as core_detect_workbook_format};
 use wasm_bindgen::prelude::*;
 
+mod diff;
 mod enums;
 mod errors;
 mod value;
@@ -268,6 +269,323 @@ export interface EvalReport {
   hasChanges: boolean;
   changedCellCount: number;
   changedCells: SheetChangedCells[];
+}
+
+export type ObjectChangeKind = "added" | "removed" | "modified";
+export type SetChangeKind = "added" | "removed";
+export type CellDiffKind = "added" | "removed" | "modified" | "style_only";
+export type SheetDiffStatus = "added" | "removed" | "modified" | "reordered";
+export type TextDiffLineKind = "context" | "added" | "removed";
+
+export interface DiffOptions {
+  sheets?: string[];
+  sheetPair?: [string, string];
+  range?: [number, number, number, number] | string;
+  compareValues?: boolean;
+  compareFormulas?: boolean;
+  compareStyles?: boolean;
+  compareLayout?: boolean;
+  compareObjects?: boolean;
+  floatTolerance?: number;
+  ignoreCase?: boolean;
+  ignoreWhitespace?: boolean;
+  maxCellDiffs?: number;
+}
+
+export interface PropertyChange {
+  field: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface BorderSide {
+  style: string;
+  color: string | null;
+}
+
+export interface CellBorders {
+  left: BorderSide | null;
+  right: BorderSide | null;
+  top: BorderSide | null;
+  bottom: BorderSide | null;
+  diagonal: BorderSide | null;
+  diagonalUp: boolean;
+  diagonalDown: boolean;
+}
+
+export interface CellAlignment {
+  horizontal: string | null;
+  vertical: string | null;
+  wrapText: boolean | null;
+  textRotation: number | null;
+  indent: number | null;
+  shrinkToFit: boolean | null;
+}
+
+export interface DiffCellStyle {
+  fontColor: string | null;
+  bgColor: string | null;
+  bold: boolean | null;
+  italic: boolean | null;
+  underline: boolean | null;
+  strikethrough: boolean | null;
+  fontFamily: string | null;
+  fontSize: number | null;
+  numFormat: string | null;
+  fillPattern: string | null;
+  borders: CellBorders | null;
+  alignment: CellAlignment | null;
+}
+
+export interface DiffCellSnapshot {
+  raw: string;
+  formula: string | null;
+  value: CellValue;
+  display: string;
+  cellType: CellType;
+  style: DiffCellStyle | null;
+}
+
+export interface CellDiff {
+  cell: string;
+  row: number;
+  col: number;
+  kind: CellDiffKind;
+  valueChanged: boolean;
+  formulaChanged: boolean;
+  typeChanged: boolean;
+  styleChanged: boolean;
+  before: DiffCellSnapshot | null;
+  after: DiffCellSnapshot | null;
+  styleChanges: PropertyChange[];
+}
+
+export interface ObjectDiff<T> {
+  name: string;
+  kind: ObjectChangeKind;
+  before: T | null;
+  after: T | null;
+  changes: PropertyChange[];
+}
+
+export interface SetChange<T> {
+  kind: SetChangeKind;
+  item: T;
+}
+
+export interface DefinedNameSnapshot {
+  name: string;
+  formula: string;
+  scopeSheet: string | null;
+  hidden: boolean;
+  comment: string | null;
+}
+
+export interface TableSnapshot {
+  name: string;
+  sheet: string;
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+  hasHeaderRow: boolean;
+  hasTotalsRow: boolean;
+  hasInsertRow: boolean;
+  columns: string[];
+  styleName: string | null;
+}
+
+export interface ChartSnapshot {
+  name: string;
+  chartType: ChartType;
+  dataRange: string;
+  title: string | null;
+  xlabel: string | null;
+  ylabel: string | null;
+  showLegend: boolean;
+  anchorRow: number;
+  anchorCol: number;
+}
+
+export type PivotSourceSnapshot =
+  | { kind: "table"; name: string }
+  | {
+      kind: "range";
+      sheet: string | null;
+      startRow: number;
+      startCol: number;
+      endRow: number;
+      endCol: number;
+    };
+
+export interface PivotFieldSnapshot {
+  column: string;
+  subtotal: boolean;
+}
+
+export interface PivotValueFieldSnapshot {
+  column: string;
+  aggregation: PivotAggregation;
+  customName: string | null;
+}
+
+export interface PivotFilterFieldSnapshot {
+  column: string;
+  selectedValues: string[] | null;
+  multipleSelection: boolean;
+}
+
+export interface PivotSnapshot {
+  name: string;
+  source: PivotSourceSnapshot;
+  destSheet: string | null;
+  destRow: number;
+  destCol: number;
+  rowFields: PivotFieldSnapshot[];
+  colFields: PivotFieldSnapshot[];
+  valueFields: PivotValueFieldSnapshot[];
+  filterFields: PivotFilterFieldSnapshot[];
+  grandTotalsRow: boolean;
+  grandTotalsCol: boolean;
+}
+
+export interface MergedCellRange {
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+}
+
+export interface CellComment {
+  row: number;
+  col: number;
+  author: string;
+  text: string;
+}
+
+export interface CellHyperlink {
+  startRow: number;
+  startCol: number;
+  endRow: number;
+  endCol: number;
+  target: string | null;
+  location: string | null;
+  display: string | null;
+  tooltip: string | null;
+}
+
+export interface DataValidationRule {
+  sqref: string;
+  kind: string;
+  operator: string | null;
+  allowBlank: boolean;
+  formula1: string | null;
+  formula2: string | null;
+  promptTitle: string | null;
+  prompt: string | null;
+  errorTitle: string | null;
+  error: string | null;
+  showInputMessage: boolean;
+  showErrorMessage: boolean;
+}
+
+export interface ConditionalFormatRule {
+  sqref: string;
+  ruleType: string;
+  operator: string | null;
+  priority: number;
+  stopIfTrue: boolean;
+  formulas: string[];
+  style: DiffCellStyle | null;
+}
+
+export interface AxisDiff {
+  index: number;
+  beforeSize: number | null;
+  afterSize: number | null;
+  beforeHidden: boolean;
+  afterHidden: boolean;
+}
+
+export interface TextDiffLine {
+  kind: TextDiffLineKind;
+  text: string;
+}
+
+export interface TextDiffHunk {
+  beforeStart: number;
+  beforeCount: number;
+  afterStart: number;
+  afterCount: number;
+  lines: TextDiffLine[];
+}
+
+export interface VbaModuleDiff {
+  name: string;
+  kind: ObjectChangeKind;
+  beforeKind: VbaModuleKind | null;
+  afterKind: VbaModuleKind | null;
+  beforeBoundSheet: string | null;
+  afterBoundSheet: string | null;
+  sourceHunks: TextDiffHunk[];
+}
+
+export interface SheetDiff {
+  name: string;
+  beforeName: string | null;
+  afterName: string | null;
+  status: SheetDiffStatus;
+  beforeIndex: number | null;
+  afterIndex: number | null;
+  beforeDimensions: [number, number] | null;
+  afterDimensions: [number, number] | null;
+  metadataChanges: PropertyChange[];
+  cells: CellDiff[];
+  totalCellChanges: number;
+  cellsTruncated: boolean;
+  tables: ObjectDiff<TableSnapshot>[];
+  mergedCells: SetChange<MergedCellRange>[];
+  comments: ObjectDiff<CellComment>[];
+  hyperlinks: ObjectDiff<CellHyperlink>[];
+  dataValidations: ObjectDiff<DataValidationRule>[];
+  conditionalFormats: ObjectDiff<ConditionalFormatRule>[];
+  rowChanges: AxisDiff[];
+  colChanges: AxisDiff[];
+}
+
+export interface DiffSummary {
+  sheetsAdded: number;
+  sheetsRemoved: number;
+  sheetsModified: number;
+  sheetsReordered: number;
+  cellsAdded: number;
+  cellsRemoved: number;
+  cellsModified: number;
+  cellsStyleOnly: number;
+  totalCellChanges: number;
+  tablesChanged: number;
+  chartsChanged: number;
+  pivotTablesChanged: number;
+  definedNamesChanged: number;
+  commentsChanged: number;
+  hyperlinksChanged: number;
+  dataValidationsChanged: number;
+  conditionalFormatsChanged: number;
+  vbaModulesChanged: number;
+  totalObjectChanges: number;
+  layoutChanges: number;
+  propertyChanges: number;
+}
+
+export interface WorkbookDiff {
+  hasChanges: boolean;
+  summary: DiffSummary;
+  workbookProperties: PropertyChange[];
+  sheets: SheetDiff[];
+  definedNames: ObjectDiff<DefinedNameSnapshot>[];
+  charts: ObjectDiff<ChartSnapshot>[];
+  pivotTables: ObjectDiff<PivotSnapshot>[];
+  vbaModules: VbaModuleDiff[];
 }
 "#;
 

@@ -2089,3 +2089,536 @@ fn test_cli_workbook_locale_date_evaluation() {
         "46196"
     );
 }
+
+#[test]
+fn test_diff_command_parses_options_and_enforces_conflicts() {
+    let cli = try_parse(&[
+        "visi",
+        "diff",
+        "before.xlsx",
+        "after.xlsx",
+        "--format",
+        "table",
+        "--styles",
+        "--layout",
+        "--tolerance",
+        "0.001",
+        "--ignore-case",
+        "--ignore-whitespace",
+        "--max-changes",
+        "25",
+        "--label-before",
+        "old",
+        "--label-after",
+        "new",
+        "--color",
+        "never",
+        "--exit-code",
+    ])
+    .expect("should parse diff command");
+    let Commands::Diff(args) = cli.command else {
+        panic!("expected Commands::Diff");
+    };
+    assert_eq!(args.files, vec!["before.xlsx", "after.xlsx"]);
+    assert_eq!(args.format, Some(visi::cli::DiffFormat::Table));
+    assert!(args.styles);
+    assert!(args.layout);
+    assert_eq!(args.tolerance, Some(0.001));
+    assert!(args.ignore_case);
+    assert!(args.ignore_whitespace);
+    assert_eq!(args.max_changes, Some(25));
+    assert_eq!(args.label_before.as_deref(), Some("old"));
+    assert_eq!(args.label_after.as_deref(), Some("new"));
+    assert_eq!(args.color, visi::cli::ColorChoice::Never);
+    assert!(args.exit_code);
+    assert!(args.eval);
+
+    assert!(
+        try_parse(&[
+            "visi", "diff", "a.xlsx", "b.xlsx", "--format", "text", "--json"
+        ])
+        .is_err()
+    );
+    assert!(
+        try_parse(&[
+            "visi",
+            "diff",
+            "a.xlsx",
+            "b.xlsx",
+            "--values-only",
+            "--formulas-only"
+        ])
+        .is_err()
+    );
+    assert!(
+        try_parse(&[
+            "visi",
+            "diff",
+            "a.xlsx",
+            "b.xlsx",
+            "--sheet",
+            "S1",
+            "--before-sheet",
+            "S1",
+            "--after-sheet",
+            "S2"
+        ])
+        .is_err()
+    );
+    assert!(try_parse(&["visi", "diff", "a.xlsx", "b.xlsx", "--before-sheet", "S1"]).is_err());
+    assert!(try_parse(&["visi", "diff", "a.xlsx", "--git", "--rev", "HEAD"]).is_err());
+}
+
+fn make_temp_dir(prefix: &str) -> std::path::PathBuf {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}_{}_{suffix}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_diff_cli_formats_filters_exit_code_and_color() {
+    let dir = make_temp_dir("visi_diff_cli");
+    let before_path = dir.join("before.xlsx");
+    let after_path = dir.join("after.xlsx");
+    let after_xlsb = dir.join("after.xlsb");
+
+    let mut wb_a = WorkbookManager::new_empty().unwrap();
+    wb_a.set_cell(0, 0, 0, "10".to_string());
+    wb_a.set_cell(0, 0, 1, "=A1*2".to_string());
+    wb_a.set_cell(0, 1, 0, "=10+5".to_string());
+    wb_a.evaluate().unwrap();
+    wb_a.save_file(before_path.to_str().unwrap()).unwrap();
+
+    let identical = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            before_path.to_str().unwrap(),
+            "--exit-code",
+        ])
+        .output()
+        .unwrap();
+    assert!(identical.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&identical.stdout).trim(),
+        "No differences found."
+    );
+
+    let quiet_identical = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "--quiet",
+            "diff",
+            before_path.to_str().unwrap(),
+            before_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(quiet_identical.status.success());
+    assert!(quiet_identical.stdout.is_empty());
+
+    let mut wb_b = WorkbookManager::new_empty().unwrap();
+    wb_b.set_cell(0, 0, 0, "20".to_string());
+    wb_b.set_cell(0, 0, 1, "=A1*2".to_string());
+    wb_b.set_cell(0, 1, 0, "=7+8".to_string());
+    wb_b.set_cell(0, 2, 0, "Added".to_string());
+    wb_b.evaluate().unwrap();
+    wb_b.save_file(after_xlsb.to_str().unwrap()).unwrap();
+    wb_b.sheets[0].set_cell_style(
+        0,
+        0,
+        visi_core::core::CellStyle {
+            bold: Some(true),
+            ..Default::default()
+        },
+    );
+    wb_b.save_file(after_path.to_str().unwrap()).unwrap();
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--label-before",
+            "v1.xlsx",
+            "--label-after",
+            "v2.xlsx",
+            "--color",
+            "never",
+            "--exit-code",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(1));
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text_stdout.contains("--- v1.xlsx"));
+    assert!(text_stdout.contains("+++ v2.xlsx"));
+    assert!(text_stdout.contains("A1"));
+    assert!(text_stdout.contains("B1"));
+    assert!(text_stdout.contains("A2"));
+    assert!(text_stdout.contains("A3"));
+    assert!(!text_stdout.contains("\x1b["));
+
+    let color_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--color",
+            "always",
+        ])
+        .output()
+        .unwrap();
+    assert!(color_out.status.success());
+    assert!(String::from_utf8_lossy(&color_out.stdout).contains("\x1b["));
+
+    let table_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--format",
+            "table",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    assert!(table_out.status.success());
+    let table_stdout = String::from_utf8_lossy(&table_out.stdout);
+    assert!(table_stdout.contains("| Cell"));
+    assert!(table_stdout.contains("| A1"));
+
+    let summary_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--format",
+            "summary",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    assert!(summary_out.status.success());
+    let summary_stdout = String::from_utf8_lossy(&summary_out.stdout);
+    assert!(summary_stdout.contains("Sheets:"));
+    assert!(summary_stdout.contains("Sheet1"));
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--json",
+            "--styles",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["has_changes"], serde_json::json!(true));
+    assert_eq!(
+        parsed["sheets"][0]["cells"][0]["cell"],
+        serde_json::json!("A1")
+    );
+    assert_eq!(parsed["sheets"][0]["cells"][0]["row"], serde_json::json!(1));
+    assert_eq!(
+        parsed["sheets"][0]["cells"][0]["col"],
+        serde_json::json!("A")
+    );
+    assert_eq!(
+        parsed["sheets"][0]["cells"][0]["style_changed"],
+        serde_json::json!(true)
+    );
+
+    let values_only_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--values-only",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v_parsed: serde_json::Value = serde_json::from_slice(&values_only_out.stdout).unwrap();
+    let v_cells: Vec<&str> = v_parsed["sheets"][0]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["cell"].as_str().unwrap())
+        .collect();
+    assert_eq!(v_cells, vec!["A1", "B1", "A3"]);
+
+    let cross_fmt = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_xlsb.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cross_fmt.status.success());
+    let cf_parsed: serde_json::Value = serde_json::from_slice(&cross_fmt.stdout).unwrap();
+    assert_eq!(cf_parsed["has_changes"], serde_json::json!(true));
+
+    let null_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args(["diff", "/dev/null", after_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(null_out.status.success());
+    let null_parsed: serde_json::Value = serde_json::from_slice(&null_out.stdout).unwrap();
+    assert_eq!(null_parsed["summary"]["sheets_added"], serde_json::json!(1));
+
+    let both_stdin = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args(["diff", "-", "-"])
+        .output()
+        .unwrap();
+    assert_eq!(both_stdin.status.code(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_diff_cli_stdin_and_cross_sheet_comparison() {
+    let dir = make_temp_dir("visi_diff_stdin");
+    let path_a = dir.join("a.xlsx");
+    let path_b = dir.join("b.xlsx");
+
+    let mut wb = WorkbookManager::new_empty().unwrap();
+    wb.set_cell(0, 0, 0, "100".to_string());
+    wb.add_sheet("Q2").unwrap();
+    wb.set_cell(1, 0, 0, "250".to_string());
+    wb.evaluate().unwrap();
+    wb.save_file(path_a.to_str().unwrap()).unwrap();
+
+    let mut wb_b = WorkbookManager::new_empty().unwrap();
+    wb_b.set_cell(0, 0, 0, "999".to_string());
+    wb_b.evaluate().unwrap();
+    wb_b.save_file(path_b.to_str().unwrap()).unwrap();
+
+    let pair_out = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            path_a.to_str().unwrap(),
+            path_a.to_str().unwrap(),
+            "--before-sheet",
+            "Sheet1",
+            "--after-sheet",
+            "Q2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(pair_out.status.success());
+    let pair_json: serde_json::Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    assert_eq!(
+        pair_json["sheets"][0]["name"],
+        serde_json::json!("Sheet1 -> Q2")
+    );
+    assert_eq!(
+        pair_json["sheets"][0]["cells"][0]["cell"],
+        serde_json::json!("A1")
+    );
+
+    let bytes = fs::read(&path_a).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args(["diff", "-", path_b.to_str().unwrap(), "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(&bytes).unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(stdin_out.status.success());
+    let stdin_json: serde_json::Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert_eq!(stdin_json["has_changes"], serde_json::json!(true));
+    assert_eq!(
+        stdin_json["sheets"][0]["cells"][0]["cell"],
+        serde_json::json!("A1")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_diff_cli_git_external_driver_and_rev_modes() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+
+    let dir = make_temp_dir("visi_diff_git");
+    let run_git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git_ok(&["init", "-b", "main"]);
+    run_git_ok(&["config", "user.email", "test@example.com"]);
+    run_git_ok(&["config", "user.name", "Test User"]);
+
+    fs::write(dir.join("README.txt"), "init\n").unwrap();
+    run_git_ok(&["add", "README.txt"]);
+    run_git_ok(&["commit", "-m", "initial commit without xlsx"]);
+
+    let book = dir.join("budget.xlsx");
+    let mut wb1 = WorkbookManager::new_empty().unwrap();
+    wb1.set_cell(0, 0, 0, "100".to_string());
+    wb1.set_cell(0, 0, 1, "=A1*2".to_string());
+    wb1.evaluate().unwrap();
+    wb1.save_file(book.to_str().unwrap()).unwrap();
+    run_git_ok(&["add", "budget.xlsx"]);
+    run_git_ok(&["commit", "-m", "add budget v1"]);
+
+    let mut wb2 = WorkbookManager::new_empty().unwrap();
+    wb2.set_cell(0, 0, 0, "150".to_string());
+    wb2.set_cell(0, 0, 1, "=A1*2".to_string());
+    wb2.evaluate().unwrap();
+    wb2.save_file(book.to_str().unwrap()).unwrap();
+    run_git_ok(&["add", "budget.xlsx"]);
+    run_git_ok(&["commit", "-m", "update budget v2"]);
+
+    let mut wb3 = WorkbookManager::new_empty().unwrap();
+    wb3.set_cell(0, 0, 0, "200".to_string());
+    wb3.set_cell(0, 0, 1, "=A1*2".to_string());
+    wb3.evaluate().unwrap();
+    wb3.save_file(book.to_str().unwrap()).unwrap();
+
+    let rev_wt = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .current_dir(&dir)
+        .args(["diff", "budget.xlsx", "--rev", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rev_wt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rev_wt.stderr)
+    );
+    let rev_wt_json: serde_json::Value = serde_json::from_slice(&rev_wt.stdout).unwrap();
+    assert_eq!(rev_wt_json["has_changes"], serde_json::json!(true));
+    assert_eq!(
+        rev_wt_json["sheets"][0]["cells"][0]["after"]["display"],
+        serde_json::json!("200")
+    );
+
+    let rev_range = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .current_dir(&dir)
+        .args(["diff", "budget.xlsx", "--rev", "HEAD~1..HEAD", "--json"])
+        .output()
+        .unwrap();
+    assert!(rev_range.status.success());
+    let rev_range_json: serde_json::Value = serde_json::from_slice(&rev_range.stdout).unwrap();
+    assert_eq!(
+        rev_range_json["sheets"][0]["cells"][0]["before"]["display"],
+        serde_json::json!("100")
+    );
+    assert_eq!(
+        rev_range_json["sheets"][0]["cells"][0]["after"]["display"],
+        serde_json::json!("150")
+    );
+
+    let rev_added = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .current_dir(&dir)
+        .args(["diff", "budget.xlsx", "--rev", "HEAD~2..HEAD~1", "--json"])
+        .output()
+        .unwrap();
+    assert!(rev_added.status.success());
+    let rev_added_json: serde_json::Value = serde_json::from_slice(&rev_added.stdout).unwrap();
+    assert_eq!(
+        rev_added_json["summary"]["sheets_added"],
+        serde_json::json!(1)
+    );
+
+    let bad_rev = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .current_dir(&dir)
+        .args(["diff", "budget.xlsx", "--rev", "nonexistent-rev-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_rev.status.code(), Some(1));
+
+    let driver_7arg = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            "--git",
+            "--color",
+            "never",
+            "budget.xlsx",
+            "/dev/null",
+            "0000000",
+            "000000",
+            book.to_str().unwrap(),
+            "1111111",
+            "100644",
+        ])
+        .output()
+        .unwrap();
+    assert!(driver_7arg.status.success());
+    let driver_stdout = String::from_utf8_lossy(&driver_7arg.stdout);
+    assert!(driver_stdout.contains("--- /dev/null"));
+    assert!(driver_stdout.contains("+++ b/budget.xlsx"));
+    assert!(driver_stdout.contains("added"));
+
+    let driver_rename = Command::new(env!("CARGO_BIN_EXE_visi"))
+        .args([
+            "diff",
+            "--git",
+            "--color",
+            "never",
+            "old.xlsx",
+            book.to_str().unwrap(),
+            "1111111",
+            "100644",
+            book.to_str().unwrap(),
+            "2222222",
+            "100644",
+            "new.xlsx",
+            "similarity index 100%",
+        ])
+        .output()
+        .unwrap();
+    assert!(driver_rename.status.success());
+
+    fs::write(dir.join(".gitattributes"), "*.xlsx diff=visi\n").unwrap();
+    let visi_bin = env!("CARGO_BIN_EXE_visi");
+    let git_diff_cmd = format!("\"{visi_bin}\" diff --git --color never");
+    let real_git = Command::new("git")
+        .current_dir(&dir)
+        .args([
+            "-c",
+            &format!("diff.visi.command={git_diff_cmd}"),
+            "diff",
+            "HEAD",
+            "--",
+            "budget.xlsx",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real_git.status.success(),
+        "real git diff failed: {}",
+        String::from_utf8_lossy(&real_git.stderr)
+    );
+    let real_git_stdout = String::from_utf8_lossy(&real_git.stdout);
+    assert!(real_git_stdout.contains("--- a/budget.xlsx"));
+    assert!(real_git_stdout.contains("+++ b/budget.xlsx"));
+    assert!(real_git_stdout.contains("A1"));
+    assert!(real_git_stdout.contains("150 -> 200"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

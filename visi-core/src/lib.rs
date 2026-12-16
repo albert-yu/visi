@@ -9,6 +9,10 @@
 pub mod core;
 mod error;
 
+pub use core::diff::{
+    CellDiff, CellDiffKind, CellRange, DiffOptions, DiffSummary, SheetDiff, SheetDiffStatus,
+    WorkbookDiff, diff_sheets, diff_workbooks,
+};
 pub use core::excel::{WorkbookFormat, detect_workbook_format};
 #[cfg(not(target_arch = "wasm32"))]
 pub use core::workbook::IncrementalFile;

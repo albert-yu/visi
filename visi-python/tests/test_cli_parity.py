@@ -411,3 +411,77 @@ def test_macro_run_without_a_write_target_is_an_error_only_when_it_mutated(
 
     assert visi_core.Workbook.load(str(src)).run_macro("Peek")[2] is False
     assert visi_core.Workbook.load(str(src)).run_macro("Go")[2] is True
+
+
+@requires_cli
+def test_diff_parity(tmp_path: Path) -> None:
+    before_path = tmp_path / "before.xlsx"
+    after_path = tmp_path / "after.xlsx"
+
+    before = visi_core.Workbook()
+    before.set_cell(0, 0, "10")
+    before.set_cell(0, 1, "=A1*2")
+    before.set_cell(1, 0, "gone")
+    before.add_chart("Sheet1", "column", "Sheet1!A1:B1", title="Rev1")
+    before.evaluate()
+    before.save(str(before_path))
+
+    after = visi_core.Workbook()
+    after.set_cell(0, 0, "15")
+    after.set_cell(0, 1, "=A1*3")
+    after.set_cell(0, 2, "added")
+    after.add_sheet("Extra")
+    after.add_chart("Sheet1", "column", "Sheet1!A1:B1", title="Rev2")
+    after.evaluate()
+    after.save(str(after_path))
+
+    res = subprocess.run(
+        [
+            resolve_visi_binary(),
+            "diff",
+            str(before_path),
+            str(after_path),
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    cli = json.loads(res.stdout)
+
+    bnd = visi_core.Workbook.load(str(before_path)).diff(
+        visi_core.Workbook.load(str(after_path))
+    )
+
+    assert bnd["has_changes"] == cli["has_changes"]
+    for key in (
+        "sheets_added",
+        "sheets_removed",
+        "sheets_modified",
+        "sheets_reordered",
+        "cells_added",
+        "cells_removed",
+        "cells_modified",
+        "cells_style_only",
+        "total_cell_changes",
+        "charts_changed",
+    ):
+        assert bnd["summary"][key] == cli["summary"][key], key
+
+    assert [(s["name"], s["status"]) for s in bnd["sheets"]] == [
+        (s["name"], s["status"]) for s in cli["sheets"]
+    ]
+    bnd_cells = bnd["sheets"][0]["cells"]
+    cli_cells = cli["sheets"][0]["cells"]
+    assert [
+        (c["cell"], c["kind"], c["value_changed"], c["formula_changed"])
+        for c in bnd_cells
+    ] == [
+        (c["cell"], c["kind"], c["value_changed"], c["formula_changed"])
+        for c in cli_cells
+    ]
+    assert [(c["name"], c["kind"]) for c in bnd["charts"]] == [
+        (c["name"], c["kind"]) for c in cli["charts"]
+    ]

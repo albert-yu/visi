@@ -2,6 +2,7 @@ use std::process;
 
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_USAGE_ERROR: i32 = 1;
+pub const EXIT_DIFF_FOUND: i32 = 1;
 pub const EXIT_IO_ERROR: i32 = 2;
 pub const EXIT_ENGINE_ERROR: i32 = 3;
 

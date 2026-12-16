@@ -634,3 +634,168 @@ def test_evaluate_incremental_and_full():
 
     wb.evaluate_full()
     assert wb.get_cell(0, 0, "Second") == 35
+
+
+def test_diff_identical_and_self():
+    wb = visi_core.Workbook()
+    wb.set_cell(0, 0, "10")
+    wb.set_cell(0, 1, "=A1*2")
+    wb.evaluate()
+
+    same = wb.diff(wb)
+    assert same["has_changes"] is False
+    assert same["sheets"] == []
+    assert same["summary"]["total_cell_changes"] == 0
+    assert same["summary"]["total_object_changes"] == 0
+
+    clone = wb.roundtrip()
+    clone.evaluate()
+    diff = wb.diff(clone)
+    assert diff["has_changes"] is False
+
+
+def test_diff_cells_formulas_and_errors():
+    before = visi_core.Workbook()
+    before.set_cell(0, 0, "10")
+    before.set_cell(0, 1, "=A1*2")
+    before.set_cell(1, 0, "old")
+    before.evaluate()
+
+    after = visi_core.Workbook()
+    after.set_cell(0, 0, "15")
+    after.set_cell(0, 1, "=A1*3")
+    after.set_cell(0, 2, "=1/0")
+    after.evaluate()
+
+    diff = before.diff(after)
+    assert diff["has_changes"] is True
+    assert diff["summary"]["sheets_modified"] == 1
+    assert diff["summary"]["cells_added"] == 1
+    assert diff["summary"]["cells_removed"] == 1
+    assert diff["summary"]["cells_modified"] == 2
+    assert diff["summary"]["total_cell_changes"] == 4
+
+    sheet = diff["sheets"][0]
+    assert sheet["name"] == "Sheet1"
+    assert sheet["status"] == "modified"
+    by_cell = {c["cell"]: c for c in sheet["cells"]}
+
+    assert by_cell["A1"]["row"] == 0
+    assert by_cell["A1"]["col"] == 0
+    assert by_cell["A1"]["kind"] == "modified"
+    assert by_cell["A1"]["value_changed"] is True
+    assert by_cell["A1"]["before"]["value"] == 10
+    assert by_cell["A1"]["after"]["value"] == 15
+
+    assert by_cell["B1"]["formula_changed"] is True
+    assert by_cell["B1"]["before"]["formula"] == "=A1*2"
+    assert by_cell["B1"]["after"]["formula"] == "=A1*3"
+    assert by_cell["B1"]["after"]["value"] == 45
+
+    assert by_cell["C1"]["kind"] == "added"
+    assert by_cell["C1"]["before"] is None
+    assert isinstance(by_cell["C1"]["after"]["value"], visi_core.CellError)
+    assert by_cell["C1"]["after"]["value"].code == "#DIV/0!"
+    assert by_cell["C1"]["after"]["cell_type"] == "error"
+
+    assert by_cell["A2"]["kind"] == "removed"
+    assert by_cell["A2"]["after"] is None
+    assert by_cell["A2"]["before"]["value"] == "old"
+
+
+def test_diff_options_and_validation():
+    before = visi_core.Workbook()
+    before.add_sheet("Second")
+    before.set_cell(0, 0, "1.000", "Sheet1")
+    before.set_cell(0, 1, "  Hello  ", "Sheet1")
+    before.set_cell(1, 0, "10", "Sheet1")
+    before.set_cell(0, 0, "100", "Second")
+    before.evaluate()
+
+    after = visi_core.Workbook()
+    after.add_sheet("Second")
+    after.set_cell(0, 0, "1.005", "Sheet1")
+    after.set_cell(0, 1, "hello", "Sheet1")
+    after.set_cell(1, 0, "20", "Sheet1")
+    after.set_cell(0, 0, "200", "Second")
+    after.evaluate()
+
+    tol_diff = before.diff(
+        after,
+        sheets=["Sheet1"],
+        float_tolerance=0.01,
+        ignore_case=True,
+        ignore_whitespace=True,
+    )
+    assert tol_diff["has_changes"] is True
+    assert len(tol_diff["sheets"]) == 1
+    assert [c["cell"] for c in tol_diff["sheets"][0]["cells"]] == ["A2"]
+
+    range_tuple = before.diff(after, sheets=["Sheet1"], range=(0, 0, 0, 0))
+    assert [c["cell"] for c in range_tuple["sheets"][0]["cells"]] == ["A1"]
+
+    range_a1 = before.diff(after, range="Second!A1:A1")
+    assert len(range_a1["sheets"]) == 1
+    assert range_a1["sheets"][0]["name"] == "Second"
+    assert [c["cell"] for c in range_a1["sheets"][0]["cells"]] == ["A1"]
+
+    capped = before.diff(after, sheets=["Sheet1"], max_cell_diffs=1)
+    assert capped["sheets"][0]["cells_truncated"] is True
+    assert capped["sheets"][0]["total_cell_changes"] == 3
+    assert len(capped["sheets"][0]["cells"]) == 1
+
+    pair = before.diff(after, sheet_pair=("Sheet1", "Second"))
+    assert pair["has_changes"] is True
+    assert pair["sheets"][0]["before_name"] == "Sheet1"
+    assert pair["sheets"][0]["after_name"] == "Second"
+
+    with pytest.raises(visi_core.InvalidArgumentError):
+        before.diff(after, sheets=["Sheet1"], sheet_pair=("Sheet1", "Second"))
+
+    with pytest.raises(visi_core.InvalidArgumentError):
+        before.diff(after, float_tolerance=-0.1)
+
+    with pytest.raises(visi_core.InvalidArgumentError):
+        before.diff(after, float_tolerance=float("nan"))
+
+    with pytest.raises(visi_core.InvalidArgumentError):
+        before.diff(after, range=(2, 0, 1, 0))
+
+    with pytest.raises(visi_core.InvalidArgumentError):
+        before.diff(after, range="not_a_range")
+
+
+def test_diff_sheets_and_objects():
+    before = visi_core.Workbook()
+    before.set_cell(0, 0, "A")
+    before.set_cell(1, 0, "10")
+    before.add_chart("Sheet1", "column", "Sheet1!A1:A2", title="Old")
+    before.add_macro("Mod1", MACRO_SRC)
+    before.evaluate()
+
+    after = visi_core.Workbook()
+    after.set_cell(0, 0, "A")
+    after.set_cell(1, 0, "10")
+    after.add_sheet("Extra")
+    cid = after.add_chart("Sheet1", "column", "Sheet1!A1:A2", title="New")
+    after.edit_chart(cid, show_legend=False)
+    after.add_macro("Mod1", MACRO_SRC.replace('"hi"', '"bye"'))
+    after.evaluate()
+
+    diff = before.diff(after)
+    assert diff["has_changes"] is True
+    assert diff["summary"]["sheets_added"] == 1
+    assert diff["summary"]["charts_changed"] == 1
+    assert diff["summary"]["vba_modules_changed"] == 1
+    assert diff["summary"]["total_object_changes"] == 2
+    assert diff["charts"][0]["kind"] == "modified"
+    assert diff["charts"][0]["after"]["chart_type"] == "column"
+    assert diff["vba_modules"][0]["name"] == "Mod1"
+    assert diff["vba_modules"][0]["kind"] == "modified"
+    assert diff["vba_modules"][0]["after_kind"] == "standard"
+    assert len(diff["vba_modules"][0]["source_hunks"]) >= 1
+
+    no_objs = before.diff(after, compare_objects=False)
+    assert no_objs["charts"] == []
+    assert no_objs["vba_modules"] == []
+    assert no_objs["summary"]["sheets_added"] == 1
